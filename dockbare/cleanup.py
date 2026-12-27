@@ -21,17 +21,15 @@ Safety layers, each on its own:
 from __future__ import annotations
 
 import logging
-import re
 import time
 from typing import Any
 
-from .dockerctl import INTERNAL_LABEL, DockerError
+from .dockerctl import ANON_VOLUME, INTERNAL_LABEL, DockerError
 from .manager import Manager, ManagerError, fmt_bytes
 from .tasks import Task
 
 log = logging.getLogger("dockbare.cleanup")
 
-ANON_VOLUME = re.compile(r"^[0-9a-f]{64}$")
 STOPPED_STATES = ("exited", "created", "dead")
 HELPER_LABEL = "dev.dockbare.helper"
 
@@ -315,7 +313,8 @@ class Cleanup:
         """Back up the volume (local + its remotes); True only when the archive and every upload succeeded."""
         m = self.m
         try:
-            opts = m._resolve_backup_options(volume, remotes=None, encrypt=None, stop_containers=False, notify=False)
+            # nothing uses the volume any more, so a plain copy is always consistent (and a dump impossible)
+            opts = m._resolve_backup_options(volume, remotes=None, encrypt=None, stop_containers=False, notify=False, method="files")
             task.add_log(f"Final backup of {volume}" + (f" (uploading to {len(opts['remotes'])} remote(s))" if opts["remotes"] else " (local only, no remotes configured)"))
             res = m._do_backup(task, volume, opts, "cleanup")
         except Exception as e:  # noqa: BLE001

@@ -103,8 +103,8 @@ class Peers:
         return {
             "ok": True, "app": "dockbare", "version": __version__, "hostname": m.hostname, "time": now,
             "uptime": now - m.started_at, "docker_ok": docker_ok,
-            "backups": {"count": len(backups), "bytes": sum(b["size"] for b in backups), "last_at": last_at},
-            "schedules": {"active": sum(1 for s in m.list_schedules() if s["enabled"]), "overdue": overdue},
+            "backups": {"count": len(backups), "bytes": m.stored_bytes(), "last_at": last_at},
+            "schedules": {"active": sum(1 for s in m.list_schedules() + (m.stacks.list_schedules() if m.stacks else []) if s["enabled"]), "overdue": overdue},
             "failed_24h": int(failed), "upload_failed_24h": int(upload_failed), "remotes": remotes,
             "encryption": m.keyring.available, "disk": disk,
             "active_tasks": len(m.tasks.list(active_only=True)), "problems": problems, "uptime": uptime,

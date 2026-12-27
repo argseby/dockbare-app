@@ -10,7 +10,7 @@ from ..archive import is_backup_filename
 ProgressFn = Callable[[int], None]
 
 SECRET_FIELDS = ("password", "private_key", "key_passphrase")
-REMOTE_TYPES = ("ftp", "sftp")
+REMOTE_TYPES = ("ftp", "sftp", "s3")
 OWN = object()  # sentinel: "this instance's own folder"
 
 
@@ -39,6 +39,7 @@ class Remote:
     """Base class. Subclasses implement ``_open``/``_close`` and the primitives."""
 
     type = "base"
+    test_write = False  # set for an explicit "Test connection": also prove that writing works
 
     def __init__(self, info: RemoteInfo):
         self.info = info
@@ -133,6 +134,11 @@ class Remote:
         with self.session():
             return self._size(self.remote_path(volume, filename, instance))
 
+    def list_volume(self, volume: str, instance=OWN) -> list[RemoteFile]:
+        """Files in one volume folder (empty when the folder does not exist)."""
+        with self.session():
+            return [RemoteFile(n, sz) for n, is_dir, sz in self._listdir(self.volume_dir(volume, instance)) if not is_dir]
+
     def list_tree(self) -> list[dict]:
         """Every volume folder under the base path, in both layouts.
 
@@ -193,4 +199,8 @@ def build_remote(info: RemoteInfo) -> Remote:
         return FTPRemote(info)
     if info.type == "sftp":
         return SFTPRemote(info)
+    if info.type == "s3":
+        from .s3 import S3Remote
+
+        return S3Remote(info)
     raise RemoteError(f"Unknown remote type: {info.type}")

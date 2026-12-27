@@ -19,12 +19,15 @@ from .manager import Manager
 from .peers import Peers
 from .uptime import Uptime
 from .metrics import Metrics
+from .muffin import Muffin
 from .alerts import Alerts
 from .cleanup import Cleanup
 from .utilities import Utilities
 from .configsync import ConfigSync
 from .recovery import Recovery
 from .reports import Reports
+from .restoretest import RestoreTests
+from .stacks import Stacks
 from .tasks import TaskManager
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -84,8 +87,13 @@ class Core:
         self.secretbox = crypto.SecretBox(settings.secret_key)
         self.tasks = TaskManager(workers=6)
         self.manager = Manager(settings, self.db, self.docker, self.keyring, self.tasks, self.secretbox)
+        self.stacks = Stacks(self.manager)
+        self.manager.stacks = self.stacks
+        self.restore_tests = RestoreTests(self.manager)
+        self.manager.restore_tests = self.restore_tests
         self.recovery = Recovery(self.manager)
         self.reports = Reports(self.manager)
+        self.manager.reports = self.reports
         self.peers = Peers(self.manager)
         self.manager.peers = self.peers
         self.uptime = Uptime(self.manager)
@@ -99,6 +107,7 @@ class Core:
         self.manager.cleanup = self.cleanup
         self.utilities = Utilities(self.manager)
         self.manager.utilities = self.utilities
+        self.muffin = Muffin(self.manager)
         self.configsync = ConfigSync(self.manager)
         self.manager.configsync = self.configsync
         self.auth = Auth(settings, self.db, on_event=self.manager.event, notify=self.manager.notifier.notify, secretbox=self.secretbox)
@@ -118,7 +127,10 @@ class Core:
             log.error("%s Logins are blocked until it is fixed.", self.auth.totp_error)
         if not self.keyring.available:
             log.warning("No DOCKBARE_ENCRYPTION_KEY set: backups will be stored and uploaded unencrypted.")
+        self.restore_tests.clean_scratch()
         self.manager.start()
+        self.stacks.install_jobs()
+        self.restore_tests.install_job()
         self.reports.install_jobs()
         self.peers.install_job()
         self.uptime.start(background=not self.settings.testing)
@@ -126,8 +138,10 @@ class Core:
         self.utilities.install_job()
         self.metrics.start(background=not self.settings.testing)
         self.configsync.install_job()
+        self.muffin.start(background=not self.settings.testing)
 
     def stop(self) -> None:
+        self.muffin.stop()
         self.configsync.stop()
         self.metrics.stop()
         self.uptime.stop()

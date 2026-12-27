@@ -83,18 +83,29 @@ export function toast(message, type = "info", ms = 4500) {
 export function modal({ title, body, footer = "", size = "", onClose } = {}) {
   const back = document.createElement("div");
   back.className = "modal-backdrop";
-  back.innerHTML = `<div class="modal ${size}" role="dialog" aria-modal="true">
-    <div class="modal-h"><h2>${esc(title)}</h2><button class="btn btn-ghost btn-icon close" data-close title="Close">${icon("x")}</button></div>
+  back.innerHTML = `<div class="modal ${size}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="modal-h"><h2>${esc(title)}</h2><button class="btn btn-ghost btn-icon close" data-close title="Close" aria-label="Close">${icon("x")}</button></div>
     <div class="modal-c">${body}</div>
     ${footer ? `<div class="modal-f">${footer}</div>` : ""}
   </div>`;
-  const close = () => { if (!back.isConnected) return; back.remove(); document.removeEventListener("keydown", onKey); onClose && onClose(); };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
+  const opener = document.activeElement;
+  let dirty = false, pressed = null;
+  const close = () => { if (!back.isConnected) return; back.remove(); document.removeEventListener("keydown", onKey); if (opener?.isConnected) opener.focus({ preventScroll: true }); onClose && onClose(); };
+  const onKey = (e) => {
+    if ($$(".modal-backdrop").pop() !== back) return;   // only the top dialog reacts
+    if (e.key === "Escape") return close();
+    if (e.key !== "Tab") return;
+    const items = $$("a[href], button:not([disabled]), input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex='0']", back).filter((x) => x.getClientRects().length);
+    const edge = e.shiftKey ? items[0] : items[items.length - 1];
+    if (items.length && (document.activeElement === edge || !back.contains(document.activeElement))) { e.preventDefault(); (e.shiftKey ? items[items.length - 1] : items[0]).focus(); }
+  };
   document.addEventListener("keydown", onKey);
-  back.addEventListener("click", (e) => { if (e.target === back) close(); });
+  back.addEventListener("input", () => (dirty = true));
+  back.addEventListener("mousedown", (e) => (pressed = e.target));
+  back.addEventListener("click", (e) => { if (e.target === back && pressed === back && !dirty) close(); });
   $$("[data-close]", back).forEach((b) => b.addEventListener("click", close));
   document.body.appendChild(back);
-  const first = $("input:not([type=hidden]), select, textarea, button.btn-primary", back);
+  const first = $(".modal-c input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .modal-c select, .modal-c textarea", back) || $(".modal-f .btn-primary, .modal-f .btn", back);
   if (first) setTimeout(() => first.focus(), 30);
   return { el: back, close, modal: $(".modal", back) };
 }
@@ -110,28 +121,44 @@ export function confirmDialog({ title = "Are you sure?", text = "", confirmLabel
   });
 }
 export function taskLogModal(taskId) {
-  const m = modal({ title: "Task", body: `<div class="muted">Loading…</div>`, size: "wide", footer: `<button class="btn" data-close>Close</button>` });
   let timer;
+  const m = modal({ title: "Task", body: `<div class="muted">Loading…</div>`, size: "wide", footer: `<button class="btn" data-close>Close</button>`, onClose: () => clearInterval(timer) });
   const load = async () => {
     try {
       const t = await api.get(`/api/tasks/${taskId}`);
       const h = $(".modal-h h2", m.el); if (h) h.textContent = t.title;
-      const body = $(".modal-c", m.el);
+      const body = $(".modal-c", m.el), old = $(".log", body);
+      const follow = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 30, top = old ? old.scrollTop : 0;
       const pct = progressPct(t);
-      body.innerHTML = `<div class="flex mb">${statusBadge(t.status)}<span class="muted small">${esc(progressText(t))}</span><span class="muted small">${t.finished ? "finished " + esc(ago(t.finished)) : "started " + esc(ago(t.started))}</span></div>
+      body.innerHTML = `<div class="flex flex-wrap mb">${statusBadge(t.status)}<span class="muted small">${esc(t.finished ? "" : progressText(t))}</span><span class="muted small">${t.finished ? "finished " + esc(ago(t.finished)) : "started " + esc(ago(t.started))}</span></div>
         <div class="progress ${t.status === "success" ? "ok" : t.status === "failure" ? "bad" : ""} ${pct == null && t.status === "running" ? "indeterminate" : ""} mb"><div data-w="${pct == null ? (t.status === "running" ? 40 : 100) : pct}"></div></div>
         ${t.error ? `<div class="banner danger">${icon("alert")}<div>${esc(t.error)}</div></div>` : ""}
         <div class="log">${esc((t.log || []).join("\n") || "No log output.")}</div>`;
       applyWidths(body);
-      if (["success", "failure", "cancelled"].includes(t.status)) clearInterval(timer);
+      const log = $(".log", body); log.scrollTop = follow ? log.scrollHeight : top;
+      if (["success", "failure", "cancelled"].includes(t.status)) { clearInterval(timer); offerUndo(m, t); }
     } catch (e) { clearInterval(timer); }
   };
   load();
   timer = setInterval(load, 1500);
-  const origClose = m.close;
-  m.close = () => { clearInterval(timer); origClose(); };
-  $$("[data-close]", m.el).forEach((b) => b.addEventListener("click", () => clearInterval(timer)));
   return m;
+}
+// A finished restore left a copy of what it replaced: one click puts that back.
+function offerUndo(m, t) {
+  const saved = t.status === "success" && t.kind === "restore" && t.result?.safety;
+  if (!saved || $("[data-undo]", m.el) || (typeof saved === "object" && !Object.keys(saved).length)) return;
+  const btn = document.createElement("button");
+  btn.className = "btn left"; btn.dataset.undo = "1";
+  btn.innerHTML = `${icon("restore")} Undo restore`;
+  $(".modal-f", m.el).prepend(btn);
+  btn.addEventListener("click", async () => {
+    if (!(await confirmDialog({ title: "Undo restore", text: "Put back the data from before the restore? Anything written since then is lost.", confirmLabel: "Undo restore", danger: true }))) return;
+    await busy(btn, async () => {
+      const r = typeof saved === "string" ? await api.post("/api/backups/restore", { path: saved, volume: t.result.volume, safety: false })
+        : await api.post("/api/stacks/undo", { stack: t.meta?.stack || "", copies: saved });
+      m.close(); taskLogModal(r.task.id);
+    }).catch((e) => toast(e.message, "error"));
+  });
 }
 
 // ----------------------------------------------------------------- helpers

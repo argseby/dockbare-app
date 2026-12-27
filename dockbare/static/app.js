@@ -4,13 +4,17 @@ import * as P from "./pages.js";
 import * as P2 from "./pages2.js";
 import { system } from "./system.js";
 import { utilities } from "./utilities.js";
+import { stacks } from "./stacks.js";
+import { tests } from "./restoretests.js";
 
 const NAV = [
-  ["dashboard", "Dashboard", "dashboard"], ["volumes", "Volumes & Backups", "database"], ["schedules", "Schedules", "calendar"],
-  ["remotes", "Remotes", "server"], ["peers", "Peers", "heart-pulse"], ["uptime", "Uptime", "radar"], ["system", "System", "cpu"], ["utilities", "Utilities", "wrench"], ["recovery", "Recovery", "life-buoy"], ["reports", "Reports", "chart"],
-  ["activity", "Activity", "activity"], ["settings", "Settings", "settings"],
+  ["", [["dashboard", "Dashboard", "dashboard"]]],
+  ["Backups", [["volumes", "Volumes", "database"], ["stacks", "Stacks", "layers"], ["schedules", "Schedules", "calendar"], ["remotes", "Remotes", "server"]]],
+  ["Restore", [["tests", "Restore tests", "shield-check"], ["recovery", "Recovery", "life-buoy"]]],
+  ["Monitoring", [["uptime", "Uptime", "radar"], ["system", "System", "cpu"], ["peers", "Peers", "heart-pulse"]]],
+  ["Manage", [["reports", "Reports", "chart"], ["activity", "Activity", "activity"], ["utilities", "Utilities", "wrench"], ["settings", "Settings", "settings"]]],
 ];
-const PAGES = { dashboard: P.dashboard, volumes: P.volumes, schedules: P.schedules, remotes: P2.remotes, peers: P2.peers, uptime: P2.uptime, system, utilities, recovery: P2.recovery, reports: P2.reports, activity: P2.activity, settings: P2.settings };
+const PAGES = { dashboard: P.dashboard, volumes: P.volumes, stacks, schedules: P.schedules, remotes: P2.remotes, tests, peers: P2.peers, uptime: P2.uptime, system, utilities, recovery: P2.recovery, reports: P2.reports, activity: P2.activity, settings: P2.settings };
 
 const theme = {
   get: () => localStorage.getItem("dockbare.theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
@@ -24,7 +28,7 @@ async function route() {
   const [key, sub] = hash.split("/");
   const page = PAGES[key] || PAGES.dashboard;
   const pageKey = PAGES[key] ? key : "dashboard";
-  $$(".nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === pageKey));
+  $$(".nav a").forEach((a) => { const on = a.dataset.page === pageKey; a.classList.toggle("active", on); on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); });
   $("#page-title").textContent = page.title;
   document.title = `${page.title} · Dockbare`;
   $("#page-actions").innerHTML = page.actions ? page.actions() : "";
@@ -102,7 +106,7 @@ async function init() {
   if (!session || !session.authenticated) { location.href = "/login"; return; }
   if (location.pathname !== "/admin") history.replaceState(null, "", "/admin" + location.hash);
   $("#brand-version").textContent = `v${session.version}`;
-  $(".nav").innerHTML = NAV.map(([k, label, ic]) => `<a href="#${k}" data-page="${k}" title="${esc(label)}">${icon(ic)} <span class="lbl">${esc(label)}</span></a>`).join("");
+  $(".nav").innerHTML = NAV.map(([group, items]) => `<div class="nav-group">${group ? `<div class="nav-label">${esc(group)}</div>` : ""}${items.map(([k, label, ic]) => `<a href="#${k}" data-page="${k}" title="${esc(label)}">${icon(ic)} <span class="lbl">${esc(label)}</span></a>`).join("")}</div>`).join("");
   $("#logout-btn").title = "Sign out";
   if (localStorage.getItem("dockbare.nav") === "collapsed") $(".app").classList.add("collapsed");
   $("#theme-btn").addEventListener("click", () => theme.toggle());

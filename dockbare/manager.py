@@ -1,6 +1,7 @@
 """Orchestration: backups, uploads, sync, schedules, pruning, restore, remotes."""
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,11 +21,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from . import __version__, archive, crypto
+from . import __version__, archive, chunks, crypto, dumps, retention
 from .config import Settings
 from .db import Database, row_to_dict, rows_to_dicts
-from .dockerctl import DockerCtl, DockerError, valid_volume_name
+from .dockerctl import ANON_VOLUME, DockerCtl, DockerError, valid_volume_name
 from .notify import Notifier, DEFAULT_SETTINGS as NOTIFY_DEFAULTS
+from .remotes.base import OWN
 from .remotes import Remote, RemoteError, RemoteInfo, SECRET_FIELDS, REMOTE_TYPES, build_remote
 from .tasks import Task, TaskManager
 
@@ -44,13 +47,24 @@ GENERAL_DEFAULTS = {
     "sync_interval_minutes": 60,
     "display_timezone": "",
     "config_autopush": True,
+    "retry_attempts": 3,          # extra tries for scheduled backups and uploads
+    "retry_delay_minutes": 10,    # before the first one; the wait grows with every try
+    "safety_keep_days": 7,        # how long the copy made before a restore is kept
 }
+
+SAFETY = "safety"  # ``source`` of the automatic copy made before a restore
+
 
 NOTIFY_SECRET_PATHS = (("ntfy", "token"), ("email", "password"), ("webhook", "secret"))
 
 
 class ManagerError(Exception):
     pass
+
+
+def policy_of(sched: dict) -> dict:
+    """Local retention policy of a schedule row."""
+    return {"mode": sched.get("retention") or "simple", **{k: int(sched.get(k) or 0) for k in retention.FIELDS}}
 
 
 class Manager:
@@ -65,7 +79,10 @@ class Manager:
         self.notifier = Notifier(self._notify_settings_plain)
         self.scheduler = BackgroundScheduler(timezone=settings.timezone, job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 3600})
         self._volume_locks: dict[str, threading.Lock] = {}
+        self._remote_locks: dict[str, threading.RLock] = {}
         self._locks_guard = threading.Lock()
+        self._remote_meta_cache: dict[tuple, dict] = {}
+        self._pack_bytes = 0   # size of the shared data files of incremental backups
         self._backup_slots = threading.BoundedSemaphore(max(1, int(self.general().get("max_parallel_backups", 2))))
         self.remote_health: dict[str, dict] = {}
         self._remote_health_locks: dict[str, threading.Lock] = {}
@@ -81,6 +98,9 @@ class Manager:
         self.cleanup = None  # set by app wiring
         self.utilities = None  # set by app wiring
         self.configsync = None  # set by app wiring
+        self.reports = None  # set by app wiring
+        self.stacks = None  # set by app wiring
+        self.restore_tests = None  # set by app wiring
 
     # ------------------------------------------------------------------ start
     def start(self) -> None:
@@ -90,12 +110,18 @@ class Manager:
         self.migrate_legacy()
         self.sync_env_remotes()
         self.docker.cleanup_helpers()
+        self._clean_partial_files()
+        try:
+            self._recover_interrupted()
+        except Exception:  # noqa: BLE001
+            log.exception("Could not clean up after an interrupted run")
         self.scan_backups()
         self.scheduler.start()
         for s in self.list_schedules():
             self._install_schedule_job(s["volume"], s)
         self._install_sync_job()
         self._install_health_job()
+        self.scheduler.add_job(self.process_retries, IntervalTrigger(seconds=30), id="retries", replace_existing=True)
         self.scheduler.add_job(self.housekeeping, IntervalTrigger(hours=6), id="housekeeping", replace_existing=True)
         self.scheduler.add_job(self.check_all_remotes, "date", id="health-initial", replace_existing=True)
         self.event("info", "app.start", f"Dockbare {__version__} started on {self.hostname}")
@@ -146,6 +172,9 @@ class Manager:
         g["events_keep_days"] = min(3650, max(7, int(g.get("events_keep_days", 365))))
         g["sync_interval_minutes"] = min(100000, max(5, int(g.get("sync_interval_minutes", 60))))
         g["remote_health_interval_minutes"] = min(100000, max(1, int(g.get("remote_health_interval_minutes", 15))))
+        g["retry_attempts"] = min(10, max(0, int(g.get("retry_attempts") or 0)))
+        g["retry_delay_minutes"] = min(1440, max(1, int(g.get("retry_delay_minutes") or 10)))
+        g["safety_keep_days"] = min(365, max(1, int(g.get("safety_keep_days") or 7)))
         g["encrypt_default"] = bool(g.get("encrypt_default"))
         g["stop_containers_default"] = bool(g.get("stop_containers_default"))
         g["sync_enabled"] = bool(g.get("sync_enabled"))
@@ -299,13 +328,22 @@ class Manager:
         cfg["host"] = (cfg.get("host") or "").strip()
         if not cfg["host"]:
             raise ManagerError("Host is required.")
-        cfg["port"] = int(cfg.get("port") or (21 if rtype == "ftp" else 22))
+        if rtype == "s3":
+            cfg["bucket"] = (cfg.get("bucket") or "").strip()
+            cfg["region"] = (cfg.get("region") or "").strip()
+            cfg["lock_days"] = min(3650, max(0, int(cfg.get("lock_days") or 0)))
+        cfg["port"] = int(cfg.get("port") or {"ftp": 21, "s3": 443}.get(rtype, 22))
         if not (0 < cfg["port"] < 65536):
             raise ManagerError("Port is out of range.")
         cfg["base_path"] = (cfg.get("base_path") or "").strip()
         if not cfg["base_path"] or cfg["base_path"].strip("/") == "":
             raise ManagerError("Base path is required and must not be the root directory.")
         cfg["instance_dir"] = bool(cfg.get("instance_dir", True))
+        if rtype == "s3":
+            try:
+                build_remote(RemoteInfo("check", name, rtype, True, cfg))
+            except RemoteError as e:
+                raise ManagerError(str(e)) from e
         return RemoteInfo(existing_id or uuid.uuid4().hex[:12], name, rtype, bool(data.get("enabled", True)), cfg, instance=self.instance_name())
 
     def save_remote(self, data: dict, remote_id: str | None = None, *, allow_env: bool = False) -> dict:
@@ -344,6 +382,9 @@ class Manager:
             if remote_id in s.get("remotes", []):
                 s["remotes"] = [x for x in s["remotes"] if x != remote_id]
                 self._store_schedule(s["volume"], s)
+        if self.stacks:
+            self.stacks.forget_remote(remote_id)
+        self.db.execute("DELETE FROM retries WHERE kind='upload' AND key LIKE ?", (f"%|{remote_id}",))
         self.remote_health.pop(remote_id, None)
         self.event("warning", "remote.deleted", f"Remote '{r['name']}' deleted", remote_id=remote_id)
 
@@ -360,7 +401,7 @@ class Manager:
                 self.delete_remote(row["id"], allow_env=True)
                 log.info("Removed env remote %s (no longer in environment)", row["name"])
 
-    def test_remote(self, data: dict | None = None, remote_id: str | None = None) -> tuple[bool, str]:
+    def test_remote(self, data: dict | None = None, remote_id: str | None = None, *, write: bool = False) -> tuple[bool, str]:
         if data is not None:
             info = self._remote_from_payload(data, remote_id)
             remote = build_remote(info)
@@ -368,6 +409,7 @@ class Manager:
             remote = self.build_remote(remote_id)
         else:
             raise ManagerError("Nothing to test.")
+        remote.test_write = write
         ok, msg = remote.test()
         learned = getattr(remote, "learned_fingerprint", None)
         if ok and learned and remote_id and not remote.config.get("host_key_fingerprint"):
@@ -411,6 +453,7 @@ class Manager:
                     self.event("warning", "remote.unreachable", f"Remote '{r['name']}' became unreachable: {msg}", remote_id=remote_id)
                 elif prev and prev.get("ok") is False and ok:
                     self.event("info", "remote.reachable", f"Remote '{r['name']}' is reachable again", remote_id=remote_id)
+                    self._retry_uploads_now(remote_id)
                 if not ok:
                     # don't leave a remote marked down for a whole health interval
                     try:
@@ -468,10 +511,16 @@ class Manager:
         root = self.settings.backup_dir
         known = {r["path"]: row_to_dict(r) for r in self.db.query("SELECT * FROM backups")}
         seen: set[str] = set()
-        added = 0
+        added = packs = 0
         for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
             volume = vdir.name
             for f in sorted(vdir.iterdir()):
+                if chunks.is_pack_name(f.name):
+                    try:
+                        packs += f.stat().st_size
+                    except OSError:
+                        pass
+                    continue
                 if not f.is_file() or not archive.is_backup_filename(f.name):
                     continue
                 path = str(f)
@@ -496,7 +545,19 @@ class Manager:
         for path in set(known) - seen:
             self.db.execute("DELETE FROM backups WHERE path=?", (path,))
             self.db.execute("DELETE FROM uploads WHERE path=?", (path,))
+        self._pack_bytes = packs
         return added
+
+    def _clean_partial_files(self) -> None:
+        """Leftovers of a run that was killed: unfinished archives, packs and restore test downloads."""
+        for f in self.settings.backup_dir.glob("*/*.part"):
+            if archive.is_backup_filename(f.name[:-5]) or chunks.is_pack_name(f.name[:-5]):
+                f.unlink(missing_ok=True)
+
+    def stored_bytes(self) -> int:
+        """Everything the backups occupy locally, including the shared packs of incremental ones."""
+        row = self.db.one("SELECT COALESCE(SUM(size),0) AS total FROM backups")
+        return int(row["total"]) + self._pack_bytes
 
     def list_backups(self, volume: str | None = None) -> list[dict]:
         self.scan_backups_if_stale()
@@ -509,6 +570,9 @@ class Manager:
             r["encrypted"] = bool(r["encrypted"])
             r["meta"] = json.loads(r["meta"]) if r.get("meta") else {}
             r["uploads"] = uploads.get(r["path"], {})
+            r["stored"] = r["size"] + int(r["meta"].get("added_bytes") or 0)   # what this backup added on disk
+            r["format"] = "incremental" if archive.is_incremental(r["filename"]) else "full"
+            r["meta"].pop("packs", None)
             r["rel_path"] = os.path.relpath(r["path"], self.settings.backup_dir)
         return rows
 
@@ -517,14 +581,40 @@ class Manager:
         rows = [b for b in self.list_backups() if b["path"] == p]
         return rows[0] if rows else None
 
+    # -------------------------------------------------------------- volume locks
     def _volume_lock(self, volume: str) -> threading.Lock:
         with self._locks_guard:
             return self._volume_locks.setdefault(volume, threading.Lock())
 
-    def _resolve_backup_options(self, volume: str, *, remotes: list[str] | None, encrypt: bool | None,
-                                stop_containers: bool | None, notify: bool | None = None) -> dict:
+    def _remote_lock(self, volume: str) -> threading.RLock:
+        """Serialises uploads and remote deletions of incremental backups of one volume (they share pack files)."""
+        with self._locks_guard:
+            return self._remote_locks.setdefault(volume, threading.RLock())
+
+    @contextmanager
+    def _locked(self, volumes: list[str], timeout: float = 0):
+        """Hold the locks of several volumes (sorted, so two stacks can never deadlock)."""
+        held = []
+        try:
+            for v in sorted(set(volumes)):
+                lock = self._volume_lock(v)
+                if not (lock.acquire(timeout=timeout) if timeout else lock.acquire(blocking=False)):
+                    raise ManagerError(f"Volume '{v}' is busy.")
+                held.append(lock)
+            yield
+        finally:
+            for lock in held:
+                lock.release()
+
+    # ------------------------------------------------------------------- backup
+    METHODS = ("files", "sqlite", "dump")
+
+    def _resolve_backup_options(self, volume: str | None, *, remotes: list[str] | None, encrypt: bool | None,
+                                stop_containers: bool | None, notify: bool | None = None, incremental: bool | None = None,
+                                method: str | None = None, sched: dict | None = None) -> dict:
         g = self.general()
-        sched = self.get_schedule(volume) or {}
+        if sched is None:
+            sched = (self.get_schedule(volume) if volume else None) or {}
         if remotes is None:
             remotes = sched.get("remotes") if sched else [r["id"] for r in self.list_remotes() if r["enabled"]]
         valid_ids = {r["id"] for r in self.list_remotes() if r["enabled"]}
@@ -534,11 +624,19 @@ class Manager:
         encrypt = bool(encrypt) and self.keyring.available
         if stop_containers is None:
             stop_containers = sched.get("stop_containers", g["stop_containers_default"])
-        return {"remotes": remotes, "encrypt": encrypt, "stop_containers": bool(stop_containers),
+        if incremental is None:
+            incremental = sched.get("incremental", False)
+        if method is None:
+            method = sched.get("method") or "files"
+        if method not in self.METHODS:
+            raise ManagerError("Unknown backup method.")
+        return {"remotes": remotes, "encrypt": encrypt, "stop_containers": bool(stop_containers), "incremental": bool(incremental),
+                "method": method, "methods": dict(sched.get("methods") or {}),
                 "notify": True if notify is None else bool(notify), "compression_level": int(g["compression_level"])}
 
     def start_backup(self, volumes: list[str], *, remotes: list[str] | None = None, encrypt: bool | None = None,
-                     stop_containers: bool | None = None, source: str = "manual") -> list[Task]:
+                     stop_containers: bool | None = None, source: str = "manual", incremental: bool | None = None,
+                     method: str | None = None) -> list[Task]:
         names = self.docker.volume_names()
         tasks = []
         for volume in volumes:
@@ -546,116 +644,357 @@ class Manager:
                 raise ManagerError(f"Unknown volume: {volume}")
             if self.tasks.active_for_volume(volume):
                 raise ManagerError(f"A task for volume '{volume}' is already running.")
-            opts = self._resolve_backup_options(volume, remotes=remotes, encrypt=encrypt, stop_containers=stop_containers)
+        for volume in volumes:
+            opts = self._resolve_backup_options(volume, remotes=remotes, encrypt=encrypt, stop_containers=stop_containers,
+                                                incremental=incremental, method=method)
             tasks.append(self.tasks.submit("backup", f"Backup {volume}", lambda t, v=volume, o=opts: self._do_backup(t, v, o, source),
                                            volume=volume, meta={"source": source}))
         return tasks
 
-    def _do_backup(self, task: Task, volume: str, opts: dict, source: str) -> dict:
-        lock = self._volume_lock(volume)
-        if not lock.acquire(blocking=False):
-            raise ManagerError(f"Volume '{volume}' is busy.")
-        stopped: list[dict] = []
-        started = time.time()
+    def _own_id(self) -> str:
         try:
-            with self._backup_slots:
-                task.add_log(f"Backup of '{volume}' started ({source}); encrypt={opts['encrypt']}, remotes={len(opts['remotes'])}")
-                self.event("info", "backup.started", f"Backup started for {volume}", volume=volume, data={"source": source})
-                containers = self.docker.containers_using(volume)
-                if opts["stop_containers"]:
-                    for c in containers:
-                        if c["status"] == "running":
-                            task.add_log(f"Stopping container {c['name']}")
-                            if self.docker.stop_container(c["id"]):
-                                stopped.append(c)
-                            else:
-                                raise ManagerError(f"Could not stop container {c['name']}; backup aborted.")
-                task.set_progress(phase="archiving", bytes=0)
-                result = archive.write_backup(
-                    self.docker, self.keyring, volume, self.settings.backup_dir / volume,
-                    encrypt=opts["encrypt"], compression_level=opts["compression_level"],
-                    progress=lambda n: task.set_progress(bytes=n),
-                )
-                for c in stopped:
-                    task.add_log(f"Starting container {c['name']}")
-                    if not self.docker.start_container(c["id"]):
-                        self.event("error", "container.start_failed", f"Container {c['name']} did not start after backup", volume=volume)
-                        self.notifier.notify("backup_failure", f"Container {c['name']} did not restart",
-                                             f"After backing up {volume}, container {c['name']} could not be started. Check it manually.", "error")
-                stopped.clear()
-                meta_extra = {
-                    "hostname": self.hostname, "instance": self.instance_name(), "app_version": __version__, "source": source,
-                    "containers": [{k: c.get(k) for k in ("name", "image", "project", "service", "destination")} for c in containers],
-                    "key_fingerprint": self.keyring.fingerprint() if opts["encrypt"] else None,
-                    "kdf_salt": self.keyring.app_salt.hex() if opts["encrypt"] else None,
-                    "compression": "gzip",
-                }
-                archive.write_meta(result, meta_extra)
-                self.db.execute(
-                    "INSERT OR REPLACE INTO backups(path, volume, filename, size, sha256, encrypted, created_at, source, meta) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (result.path, volume, result.filename, result.size, result.sha256, int(result.encrypted), result.created_at, source,
-                     json.dumps({**result.__dict__, **meta_extra})))
-                task.set_progress(phase="done", bytes=result.size)
-                msg = f"Backup for {volume} completed: {_fmt_bytes(result.size)} ({_fmt_bytes(result.raw_bytes)} raw) in {result.duration:.1f}s"
-                task.add_log(msg)
-                self.event("success", "backup.completed", msg, volume=volume, backup=result.filename,
-                           data={"size": result.size, "raw": result.raw_bytes, "encrypted": result.encrypted, "duration": result.duration, "source": source})
-                if opts["notify"]:
-                    self.notifier.notify("backup_success", f"Backup completed: {volume}", msg, "success")
-                self.storage_sample()
-        except Exception as e:
-            for c in stopped:
-                self.docker.start_container(c["id"])
-            msg = f"Backup for {volume} failed: {e}"
-            self.event("error", "backup.failed", msg, volume=volume, data={"source": source, "duration": time.time() - started})
-            if opts.get("notify", True):
-                self.notifier.notify("backup_failure", f"Backup failed: {volume}", msg, "error")
-            raise
-        finally:
-            lock.release()
+            return self.docker.own_container_id() or ""
+        except Exception:  # noqa: BLE001
+            return ""
 
-        upload_results = {}
-        if opts["remotes"]:
-            task.set_progress(phase="uploading")
-            upload_results = self._upload_backup(result.path, volume, result.filename, opts["remotes"], task)
-        return {"path": result.path, "filename": result.filename, "size": result.size, "sha256": result.sha256,
-                "encrypted": result.encrypted, "uploads": upload_results}
+    def _stop_order(self, containers: list[dict]) -> list[dict]:
+        """Containers sorted so that whatever depends on another one stops first (compose ``depends_on``)."""
+        by_service = {c.get("service"): c for c in containers if c.get("service")}
+        done: list[dict] = []
+        state: dict[str, int] = {}
 
+        def visit(c: dict) -> None:
+            if state.get(c["id"]):
+                return
+            state[c["id"]] = 1
+            for dep in c.get("depends_on") or []:
+                if dep in by_service:
+                    visit(by_service[dep])
+            done.append(c)   # dependencies come first in ``done``
+
+        for c in containers:
+            visit(c)
+        return done[::-1]
+
+    def _stop_all(self, task: Task, containers: list[dict], stopped: list[dict], what: str) -> None:
+        own = self._own_id()
+        for c in self._stop_order([c for c in containers if c["status"] == "running" and c["id"] != own]):
+            task.add_log(f"Stopping container {c['name']}")
+            stopped.append(c)   # before stopping: a stop that timed out may still have gone through
+            self._remember_stopped(c, True)
+            if not self.docker.stop_container(c["id"]):
+                raise ManagerError(f"Could not stop container {c['name']}; {what} aborted.")
+
+    def _start_all(self, task: Task, stopped: list[dict], what: str) -> None:
+        """Start again in reverse order. Never raises: every container gets its chance."""
+        order, needed = stopped[::-1], {d for c in stopped for d in c.get("depends_on") or []}
+        stopped.clear()
+        for c in order:
+            task.add_log(f"Starting container {c['name']}")
+            if not self.docker.start_container(c["id"]):
+                self.event("error", "container.start_failed", f"Container {c['name']} did not start after {what}")
+                self.notifier.notify("backup_failure", f"Container {c['name']} did not restart",
+                                     f"After the {what}, container {c['name']} could not be started. Check it manually.", "error")
+                continue
+            self._remember_stopped(c, False)
+            if c.get("service") in needed and hasattr(self.docker, "wait_healthy"):
+                self.docker.wait_healthy(c["id"])
+
+    def _remember_stopped(self, c: dict, stopped: bool) -> None:
+        """Written down, so that a crash during a backup does not leave an app switched off."""
+        with self._locks_guard:
+            cur = {k: v for k, v in (self.db.get_setting("stopped_containers", {}) or {}).items() if k != c["id"]}
+            if stopped:
+                cur[c["id"]] = c["name"]
+            self.db.set_setting("stopped_containers", cur)
+
+    def _journal_restore(self, entries: dict[str, str | None]) -> None:
+        """Volumes being overwritten right now and the copy of their previous content."""
+        if entries:
+            with self._locks_guard:
+                cur = {**(self.db.get_setting("restore_journal", {}) or {}), **entries}
+                self.db.set_setting("restore_journal", {v: p for v, p in cur.items() if p})
+
+    def _recover_interrupted(self) -> None:
+        """Called once at start, after a crash or a restart in the middle of something."""
+        items = [(p, v) for v, p in (self.db.get_setting("restore_journal", {}) or {}).items() if os.path.isfile(p)]
+        self.db.set_setting("restore_journal", {})
+        if not items:
+            self._start_left_stopped()
+            return
+        names = ", ".join(v for _, v in items)
+        self.event("error", "restore.interrupted", f"A restore into {names} was interrupted; putting the previous content back")
+
+        def run(task: Task) -> dict:
+            try:   # the apps stay off until their data is whole again
+                return self._run_restore(task, items, safety=False)
+            finally:
+                self._start_left_stopped()
+
+        self.tasks.submit("restore", f"Undo interrupted restore of {names}", run, volume=items[0][1] if len(items) == 1 else None)
+
+    def _start_left_stopped(self) -> None:
+        """After a crash or restart: start what an interrupted backup or restore had stopped (last stopped first)."""
+        for cid, name in reversed(list((self.db.get_setting("stopped_containers", {}) or {}).items())):
+            ok = self.docker.start_container(cid)
+            self.event("warning" if ok else "error", "container.restarted" if ok else "container.start_failed",
+                       f"Container {name} was still stopped by an interrupted backup or restore" + ("; started again" if ok else " and could not be started"))
+            if not ok:
+                self.notifier.notify("backup_failure", f"Container {name} did not restart", "It was stopped for a backup or restore that was interrupted. Check it manually.", "error")
+        self.db.set_setting("stopped_containers", {})
+
+    def _dump_container(self, volume: str, containers: list[dict]) -> dict:
+        dbs = [c for c in containers if c.get("engine")]
+        if not dbs:
+            raise ManagerError(f"No PostgreSQL or MySQL/MariaDB container uses volume '{volume}', so there is nothing to dump.")
+        up = [c for c in dbs if c["status"] == "running"]
+        if not up:
+            raise ManagerError(f"The database container {dbs[0]['name']} must be running for a database dump.")
+        return up[0]
+
+    def _write_archive(self, task: Task, volume: str, method: str, containers: list[dict], opts: dict, ts: datetime, folder: Path | None = None):
+        kind, stream = "files", None
+        if method == "dump":
+            c = self._dump_container(volume, containers)
+            kind, stream = "dump", dumps.dump_stream(self.docker, c, c["engine"], task.add_log)
+        elif method == "sqlite":
+            stream = self.docker.sqlite_archive_stream(volume, task.add_log)
+        distrust = self.db.get_setting("chunks_distrust", []) or []
+        res = archive.write_backup(
+            self.docker, self.keyring, volume, folder or self.settings.backup_dir / volume, encrypt=opts["encrypt"],
+            compression_level=opts["compression_level"], progress=lambda n: task.set_progress(bytes=n), ts=ts, stream=stream, kind=kind,
+            incremental=bool(opts.get("incremental")) and kind == "files", full=volume in distrust)
+        if volume in distrust:
+            if res.format == "incremental":
+                self.db.set_setting("chunks_distrust", [v for v in distrust if v != volume])
+        return res
+
+    def _free_ts(self, volumes: list[str]) -> datetime:
+        """A timestamp (whole seconds, used as file name) that none of the volumes has a backup for."""
+        ts = datetime.now(timezone.utc).replace(microsecond=0)
+        while any(next((self.settings.backup_dir / v).glob(ts.strftime(archive.TS_FORMAT) + ".*"), None) for v in volumes):
+            ts += timedelta(seconds=1)
+        return ts
+
+    def _register(self, res, containers: list[dict], opts: dict, source: str, **extra) -> None:
+        """Write the sidecar and the database row of a finished archive."""
+        meta_extra = {
+            "hostname": self.hostname, "instance": self.instance_name(), "app_version": __version__, "source": source,
+            "containers": [{k: c.get(k) for k in ("name", "image", "project", "service", "destination")} for c in containers],
+            "key_fingerprint": self.keyring.fingerprint() if opts["encrypt"] else None,
+            "kdf_salt": self.keyring.app_salt.hex() if opts["encrypt"] else None,
+            "compression": "gzip", **extra,
+        }
+        archive.write_meta(res, meta_extra)
+        self.db.execute(
+            "INSERT OR REPLACE INTO backups(path, volume, filename, size, sha256, encrypted, created_at, source, meta) VALUES(?,?,?,?,?,?,?,?,?)",
+            (res.path, res.volume, res.filename, res.size, res.sha256, int(res.encrypted), res.created_at, source,
+             json.dumps({**res.__dict__, **meta_extra})))
+
+    def _do_backup(self, task: Task, volume: str, opts: dict, source: str) -> dict:
+        return self._run_backup(task, [volume], opts, source)[volume]
+
+    def _run_backup(self, task: Task, volumes: list[str], opts: dict, source: str, stack: dict | None = None) -> dict[str, dict]:
+        """Back up one volume, or all volumes of a stack at one point in time (all of them or none).
+
+        ``opts["retry"]`` = ``(kind, key, attempt)`` makes a failure queue another try instead of alerting.
+        """
+        label = f"stack {stack['name']}" if stack else volumes[0]
+        ev_volume = None if stack else volumes[0]
+        started = time.time()
+        stopped: list[dict] = []
+        written: list = []
+        with self._locked(volumes):
+            try:
+                with self._backup_slots:
+                    mode = ", incremental" if opts.get("incremental") else ""
+                    task.add_log(f"Backup of '{label}' started ({source}); encrypt={opts['encrypt']}, remotes={len(opts['remotes'])}{mode}")
+                    for v in volumes:
+                        self.event("info", "backup.started", f"Backup started for {v}", volume=v, data={"source": source})
+                    users = {v: self.docker.containers_using(v) for v in volumes}
+                    method = {v: (opts.get("methods") or {}).get(v) or opts.get("method") or "files" for v in volumes}
+                    dump_ids = {self._dump_container(v, users[v])["id"] for v in volumes if method[v] == "dump"}
+                    if opts["stop_containers"]:
+                        want = {c["id"]: c for v in volumes if stack or method[v] == "files" for c in users[v]}
+                        if stack and stack.get("project"):
+                            want.update({c["id"]: c for c in self.docker.project_containers(stack["project"])})
+                        self._stop_all(task, [c for i, c in want.items() if i not in dump_ids], stopped, "backup")
+                    ts = self._free_ts(volumes)
+                    # dumps first: the database has to be up, everything else is already quiet
+                    for v in sorted(volumes, key=lambda v: (method[v] != "dump", v)):
+                        task.set_progress(phase="archiving", bytes=0, volume=v)
+                        if stack:
+                            task.add_log(f"Archiving {v}")
+                        written.append(self._write_archive(task, v, method[v], users[v], opts, ts))
+                    self._start_all(task, stopped, "backup")
+                    extra = {"stack": stack["name"], "set": f"{stack['name']}@{ts.strftime(archive.TS_FORMAT)}", "set_volumes": sorted(volumes)} if stack else {}
+                    for res in written:
+                        self._register(res, users[res.volume], opts, source, method=method[res.volume], **extra)
+                        stored = res.size + res.added_bytes
+                        msg = f"Backup for {res.volume} completed: {_fmt_bytes(stored)} ({_fmt_bytes(res.raw_bytes)} raw) in {res.duration:.1f}s"
+                        if res.format == "incremental":
+                            msg += f", {_fmt_bytes(res.reused_bytes)} unchanged"
+                        task.add_log(msg)
+                        self.event("success", "backup.completed", msg, volume=res.volume, backup=res.filename,
+                                   data={"size": stored, "raw": res.raw_bytes, "encrypted": res.encrypted, "duration": res.duration, "source": source,
+                                         **({"stack": stack["name"]} if stack else {})})
+                    total = sum(r.size + r.added_bytes for r in written)
+                    task.set_progress(phase="done", bytes=total, volume=ev_volume)
+                    if opts["notify"]:
+                        text = msg if not stack else f"{len(written)} volumes, {_fmt_bytes(total)} in {time.time() - started:.1f}s"
+                        self.notifier.notify("backup_success", f"Backup completed: {label}", text, "success")
+                    if opts.get("retry"):
+                        self._clear_retry(*opts["retry"][:2])
+                    self.storage_sample()
+            except Exception as e:
+                self._start_all(task, stopped, "backup")
+                for res in written:   # half a set is worse than none: it would look restorable
+                    self._delete_files(Path(res.path))
+                msg = f"Backup for {label} failed: {e}"
+                if opts.get("retry") and self._queue_retry(*opts["retry"], error=str(e)):
+                    due = self._retry_delay(opts["retry"][2] + 1)
+                    task.add_log(f"Will try again in {due // 60} min")
+                    self.event("warning", "backup.retry", f"{msg}. Trying again in {due // 60} min (attempt {opts['retry'][2] + 2})", volume=ev_volume)
+                else:
+                    if opts.get("retry"):
+                        self._clear_retry(*opts["retry"][:2])
+                        if opts["retry"][2]:
+                            msg += f" (after {opts['retry'][2] + 1} attempts)"
+                    self.event("error", "backup.failed", msg, volume=ev_volume, data={"source": source, "duration": time.time() - started,
+                                                                                    **({"stack": stack["name"]} if stack else {})})
+                    if opts.get("notify", True):
+                        self.notifier.notify("backup_failure", f"Backup failed: {label}", msg, "error")
+                raise
+
+        out = {}
+        for res in written:
+            uploads = {}
+            if opts["remotes"]:
+                task.set_progress(phase="uploading", volume=res.volume)
+                uploads = self._upload_backup(res.path, res.volume, res.filename, opts["remotes"], task)
+            out[res.volume] = {"path": res.path, "filename": res.filename, "size": res.size + res.added_bytes, "sha256": res.sha256,
+                               "encrypted": res.encrypted, "uploads": uploads}
+        return out
+
+    # ------------------------------------------------------------------ retries
+    def _retry_delay(self, attempt: int) -> int:
+        """Seconds before the given retry (1 = first); waits longer every time, at most 6 hours."""
+        return min(6 * 3600, max(1, int(self.general()["retry_delay_minutes"])) * 60 * attempt)
+
+    def _queue_retry(self, kind: str, key: str, attempt: int, *, error: str = "", data: dict | None = None) -> bool:
+        """Plan another try after failed attempt number ``attempt`` (0 = the first one). False when used up."""
+        if attempt >= int(self.general()["retry_attempts"]):
+            return False
+        self.db.execute("INSERT OR REPLACE INTO retries(kind, key, attempt, due, error, data) VALUES(?,?,?,?,?,?)",
+                        (kind, key, attempt + 1, time.time() + self._retry_delay(attempt + 1), error[:500], json.dumps(data) if data else None))
+        return True
+
+    def _clear_retry(self, kind: str, key: str) -> None:
+        self.db.execute("DELETE FROM retries WHERE kind=? AND key=?", (kind, key))
+
+    def list_retries(self) -> list[dict]:
+        out = rows_to_dicts(self.db.query("SELECT kind, key, attempt, due, error, data FROM retries ORDER BY due"))
+        for r in out:
+            r["data"] = json.loads(r["data"]) if r["data"] else {}
+        return out
+
+    def process_retries(self, now: float | None = None) -> int:
+        """Start everything that is due. Kept in the database, so a restart does not lose a retry."""
+        n = 0
+        for r in self.list_retries():
+            if r["due"] > (now or time.time()):
+                continue
+            kind, key = r["kind"], r["key"]
+            if kind == "upload":
+                self._clear_retry(kind, key)
+                d = r["data"]
+                if not os.path.isfile(d["path"]) or not self.get_remote(d["remote_id"]):
+                    continue
+                self.tasks.submit("upload", f"Retry upload of {os.path.basename(d['path'])} ({d['volume']})",
+                                  lambda t, d=d, a=r["attempt"]: self._upload_backup(d["path"], d["volume"], os.path.basename(d["path"]), [d["remote_id"]], t, attempt=a))
+            elif kind == "backup":
+                if self.tasks.active_for_volume(key):
+                    continue
+                self._clear_retry(kind, key)
+                self._scheduled_backup(key, attempt=r["attempt"])
+            elif kind == "stack" and self.stacks:
+                if self.stacks.busy(key):
+                    continue
+                self._clear_retry(kind, key)
+                self.stacks.scheduled(key, attempt=r["attempt"])
+            n += 1
+        return n
+
+    def _retry_uploads_now(self, remote_id: str) -> None:
+        """A remote is back: do not wait for the next retry, and give uploads that had given up one more chance."""
+        for r in self.list_retries():
+            if r["kind"] == "upload" and r["data"].get("remote_id") == remote_id:
+                self.db.execute("UPDATE retries SET due=? WHERE kind='upload' AND key=?", (time.time(), r["key"]))
+        last = int(self.general()["retry_attempts"])
+        for u in self.db.query("SELECT u.path, b.volume FROM uploads u JOIN backups b ON b.path = u.path WHERE u.remote_id=? AND u.status='failed'", (remote_id,)):
+            self.db.execute("INSERT OR IGNORE INTO retries(kind, key, attempt, due, error, data) VALUES('upload',?,?,?,'',?)",
+                            (f"{u['path']}|{remote_id}", last, time.time(), json.dumps({"path": u["path"], "volume": u["volume"], "remote_id": remote_id})))
+
+    # ------------------------------------------------------------------ uploads
     def _set_upload_status(self, path: str, remote_id: str, status: str, error: str | None = None) -> None:
         self.db.execute(
             "INSERT INTO uploads(path, remote_id, status, updated_at, error) VALUES(?,?,?,?,?) "
             "ON CONFLICT(path, remote_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, error=excluded.error",
             (path, remote_id, status, time.time(), error))
 
-    def _upload_backup(self, path: str, volume: str, filename: str, remote_ids: list[str], task: Task | None = None,
-                       remote_objs: dict[str, Remote] | None = None) -> dict[str, str]:
-        results: dict[str, str] = {}
+    def _send(self, remote: Remote, path: str, volume: str, filename: str, progress=None) -> None:
+        """Copy one backup to a remote. Incremental: missing packs, then the sidecar, the index last, so a
+        backup that is visible on the remote is always complete."""
         meta_path = archive.meta_path_for(path)
+        with remote.session():
+            if archive.is_incremental(path):
+                with self._remote_lock(volume):
+                    folder = Path(path).parent
+                    packs = archive.required_packs(path, self.keyring)
+                    there = {f.name: f.size for f in remote.list_volume(volume)}
+                    for name in packs:
+                        if there.get(name) != (folder / name).stat().st_size:
+                            remote.upload(str(folder / name), volume, name, progress=progress)
+                    remote.upload(meta_path, volume, os.path.basename(meta_path))
+                    remote.upload(path, volume, filename)
+            else:
+                remote.upload(path, volume, filename, progress=progress)
+                if os.path.isfile(meta_path):
+                    remote.upload(meta_path, volume, os.path.basename(meta_path))
+
+    def _upload_backup(self, path: str, volume: str, filename: str, remote_ids: list[str], task: Task | None = None,
+                       remote_objs: dict[str, Remote] | None = None, attempt: int = 0) -> dict[str, str]:
+        results: dict[str, str] = {}
         for rid in remote_ids:
             r = self.get_remote(rid)
             if not r or not r["enabled"]:
                 results[rid] = "skipped"
                 continue
+            key = f"{path}|{rid}"
             try:
                 remote = remote_objs[rid] if remote_objs and rid in remote_objs else self.build_remote(rid)
                 if task:
-                    task.add_log(f"Uploading to {r['name']} ({r['type']})")
-                    task.set_progress(remote=r["name"], upload_bytes=0, upload_total=os.path.getsize(path))
-                with remote.session():
-                    remote.upload(path, volume, filename, progress=(lambda n: task.set_progress(upload_bytes=n)) if task else None)
-                    if os.path.isfile(meta_path):
-                        remote.upload(meta_path, volume, os.path.basename(meta_path))
+                    task.add_log(f"Uploading {filename} to {r['name']} ({r['type']})")
+                    task.set_progress(remote=r["name"], upload_bytes=0, upload_total=None if archive.is_incremental(path) else os.path.getsize(path))
+                self._send(remote, path, volume, filename, (lambda n: task.set_progress(upload_bytes=n)) if task else None)
                 self._set_upload_status(path, rid, "synced")
+                self._clear_retry("upload", key)
                 self.event("success", "upload.completed", f"Uploaded {filename} to {r['name']}", volume=volume, remote_id=rid, backup=filename,
                            data={"size": os.path.getsize(path)})
                 results[rid] = "synced"
             except Exception as e:  # noqa: BLE001
-                self._set_upload_status(path, rid, "failed", str(e))
-                self.event("error", "upload.failed", f"Upload of {filename} to {r['name']} failed: {e}", volume=volume, remote_id=rid, backup=filename)
-                self.notifier.notify("upload_failure", f"Upload failed: {volume} → {r['name']}", str(e), "error")
                 results[rid] = "failed"
                 if task:
                     task.add_log(f"Upload to {r['name']} failed: {e}")
+                if self._queue_retry("upload", key, attempt, error=str(e), data={"path": path, "volume": volume, "remote_id": rid}):
+                    mins = self._retry_delay(attempt + 1) // 60
+                    self._set_upload_status(path, rid, "retrying", str(e))
+                    self.event("warning", "upload.retry", f"Upload of {filename} to {r['name']} failed: {e}. Trying again in {mins} min", volume=volume, remote_id=rid, backup=filename)
+                else:
+                    self._clear_retry("upload", key)
+                    self._set_upload_status(path, rid, "failed", str(e))
+                    self.event("error", "upload.failed", f"Upload of {filename} to {r['name']} failed: {e}", volume=volume, remote_id=rid, backup=filename)
+                    self.notifier.notify("upload_failure", f"Upload failed: {volume} → {r['name']}", str(e), "error")
         return results
 
     def start_push(self, path: str, remote_ids: list[str]) -> Task:
@@ -664,140 +1003,412 @@ class Manager:
         return self.tasks.submit("upload", f"Upload {p.name} ({volume})",
                                  lambda t: self._upload_backup(str(p), volume, p.name, remote_ids, t), volume=volume)
 
-    def start_restore(self, path: str, volume: str) -> Task:
+    def fetch_backup(self, remote: Remote, volume: str, filename: str, folder: Path, *, instance=OWN, progress=None, log=None) -> Path:
+        """Download a backup with its sidecar and, for incremental ones, every pack that is not there yet."""
+        folder.mkdir(parents=True, exist_ok=True)
+        local, meta_name = folder / filename, filename + archive.META_EXT
+        with remote.session():
+            rsize = remote.size(volume, filename, instance=instance)
+            if rsize is None:
+                raise ManagerError("File no longer exists on the remote.")
+            try:
+                if remote.exists(volume, meta_name, instance=instance):
+                    remote.download(volume, meta_name, str(folder / meta_name), instance=instance)
+            except Exception as e:  # noqa: BLE001
+                if log:
+                    log(f"Metadata not downloaded: {e}")
+            if local.is_file() and local.stat().st_size == rsize:
+                if log:
+                    log("Local copy already present, skipping download")
+            else:
+                remote.download(volume, filename, str(local), progress=progress, instance=instance)
+                if log:
+                    log(f"Downloaded {_fmt_bytes(rsize)}")
+            packs = archive.required_packs(local, self.keyring)
+            if packs:
+                there = {f.name: f.size for f in remote.list_volume(volume, instance=instance)}
+                todo = [n for n in packs if not (folder / n).is_file() or (folder / n).stat().st_size != there.get(n)]
+                for i, name in enumerate(todo, 1):
+                    if name not in there:
+                        raise ManagerError(f"Data file {name} of this incremental backup is missing on the remote.")
+                    remote.download(volume, name, str(folder / name), progress=progress, instance=instance)
+                if log:
+                    log(f"Downloaded {len(todo)} of {len(packs)} data file(s)")
+        return local
+
+    # ------------------------------------------------------------------ restore
+    def start_restore(self, path: str, volume: str, *, safety: bool = True) -> Task:
         p = self.resolve_backup_path(path)
         if not valid_volume_name(volume) or not self.docker.volume_exists(volume):
             raise ManagerError(f"Target volume '{volume}' does not exist.")
         if self.tasks.active_for_volume(volume):
             raise ManagerError(f"A task for volume '{volume}' is already running.")
-        return self.tasks.submit("restore", f"Restore {p.name} → {volume}", lambda t: self._do_restore(t, str(p), volume), volume=volume)
+        return self.tasks.submit("restore", f"Restore {p.name} → {volume}", lambda t: self._do_restore(t, str(p), volume, safety=safety), volume=volume)
 
-    def _do_restore(self, task: Task, path: str, volume: str, *, notify: bool = True) -> dict:
-        lock = self._volume_lock(volume)
-        if not lock.acquire(blocking=False):
-            raise ManagerError(f"Volume '{volume}' is busy.")
-        filename = os.path.basename(path)
-        stopped: list[dict] = []
+    def _do_restore(self, task: Task, path: str, volume: str, *, notify: bool = True, safety: bool = True, verified: bool = False) -> dict:
+        res = self._run_restore(task, [(path, volume)], notify=notify, safety=safety, verified=verified)
+        return {"volume": volume, "filename": os.path.basename(path), "safety": res["safety"].get(volume)}
+
+    def _run_restore(self, task: Task, items: list[tuple[str, str]], *, notify: bool = True, safety: bool = True, verified: bool = False,
+                     stack: dict | None = None) -> dict:
+        """Restore one or more backups into volumes.
+
+        Nothing is touched before every backup has been read completely. Then the current content of all
+        targets is saved, and if anything goes wrong from there on, that copy is put back.
+        """
+        volumes = [v for _, v in items]
+        label = f"stack {stack['name']}" if stack else f"{os.path.basename(items[0][0])} into {volumes[0]}"
+        ev = {"volume": None if stack else volumes[0], "backup": None if stack else os.path.basename(items[0][0])}
         started = time.time()
+        stopped: list[dict] = []
+        saved: dict[str, Any] = {}
+        touched: list[str] = []
+        with self._locked(volumes):
+            try:
+                self.event("warning", "restore.started", f"Restore of {label} started", **ev)
+                if notify:
+                    self.notifier.notify("restore", f"Restore started: {label}", f"Restoring {label}", "warning")
+                kinds: dict[str, str] = {}
+                for path, volume in items:
+                    if archive.is_encrypted_file(path) and not self.keyring.available:
+                        raise ManagerError("This backup is encrypted but no encryption key is configured.")
+                    if verified:
+                        kinds[volume] = "dump" if self._is_dump(path) else "files"
+                        continue
+                    task.add_log(f"Checking {os.path.basename(path)} before touching {volume}")
+                    task.set_progress(phase="checking backup", bytes=0, total=archive.progress_total(path), volume=volume)
+                    check = archive.verify_backup(path, self.keyring, progress=lambda n: task.set_progress(bytes=n))
+                    if not check["ok"]:
+                        raise ManagerError(f"The backup is not usable: {check['error']}. Nothing was changed.")
+                    kinds[volume] = check["kind"]
+                users = {v: self.docker.containers_using(v) for v in volumes}
+                db = {v: self._dump_container(v, users[v]) for v in volumes if kinds[v] == "dump"}
+                want = {c["id"]: c for v in volumes for c in users[v]}
+                projects = {c["project"] for c in db.values() if c.get("project")} | ({stack["project"]} if stack and stack.get("project") else set())
+                for proj in projects:   # apps of the same stack must not write while their database is replaced
+                    want.update({c["id"]: c for c in self.docker.project_containers(proj)})
+                keep_up = {c["id"] for c in db.values()}
+                self._stop_all(task, [c for i, c in want.items() if i not in keep_up], stopped, "restore")
+                if safety:
+                    for v in volumes:
+                        saved[v] = self._safety_backup(task, v, "dump" if v in db else "files", users[v])
+                self._journal_restore({v: str(p) for v, p in saved.items()})
+                for path, volume in items:
+                    total = archive.progress_total(path)
+                    task.set_progress(phase="restoring", bytes=0, total=total, volume=volume)
+                    task.add_log(f"Restoring {os.path.basename(path)} into {volume}")
+                    touched.append(volume)
+                    self._put_back(path, volume, db.get(volume), task, lambda n: task.set_progress(bytes=n))
+                msg = f"Restore of {label} completed in {time.time() - started:.1f}s"
+                task.add_log(msg)
+                self.event("success", "restore.completed", msg, data={"duration": time.time() - started, "safety": {v: p.name for v, p in saved.items()}}, **ev)
+                if notify:
+                    self.notifier.notify("restore", f"Restore completed: {label}", msg, "success")
+                return {"volumes": volumes, "safety": {v: str(p) for v, p in saved.items()}}
+            except Exception as e:
+                msg = f"Restore of {label} failed: {e}"
+                for v in touched:
+                    if v not in saved:
+                        msg += f" Volume {v} may be incomplete (no safety copy was made)."
+                        continue
+                    try:
+                        task.add_log(f"Putting the previous content of {v} back")
+                        self._put_back(str(saved[v]), v, db.get(v), task)
+                        msg += f" The previous content of {v} was put back."
+                        self.event("warning", "restore.rolled_back", f"Previous content of {v} put back after a failed restore", volume=v)
+                    except Exception as e2:  # noqa: BLE001
+                        msg += f" Putting the previous content of {v} back failed too ({e2}); it is saved as {saved[v].name}."
+                self.event("error", "restore.failed", msg, **ev)
+                if notify:
+                    self.notifier.notify("restore", f"Restore failed: {label}", msg, "error")
+                raise ManagerError(msg) from e
+            finally:
+                self._journal_restore({v: None for v in saved})
+                self._start_all(task, stopped, "restore")
+
+    def _put_back(self, path: str, volume: str, db_container: dict | None, task: Task, progress=None) -> None:
+        if db_container is None:
+            archive.restore_backup(self.docker, self.keyring, volume, path, clear=True, progress=progress)
+        else:
+            reader = io.BufferedReader(archive._StreamReader(archive.open_backup_stream(path, self.keyring, progress)), archive.CHUNK)
+            dumps.restore_stream(self.docker, db_container, reader, task.add_log)
+
+    def backup_footprint(self, b: dict) -> int:
+        """Bytes needed to download a backup completely, shared data files included."""
+        folder = Path(b["path"]).parent
+        packs = archive.required_packs(b["path"], self.keyring) if os.path.isfile(b["path"]) else []
+        return b["size"] + sum((folder / n).stat().st_size for n in packs if (folder / n).is_file())
+
+    def _is_dump(self, path: str) -> bool:
+        return (archive.read_meta(path) or {}).get("kind") == "dump" or archive.is_dump(path, self.keyring)
+
+    def _safety_backup(self, task: Task, volume: str, method: str, containers: list[dict]) -> Path:
+        """Copy of what is about to be overwritten. Stays local and expires after ``safety_keep_days``."""
         try:
-            self.event("warning", "restore.started", f"Restore of {filename} into {volume} started", volume=volume, backup=filename)
-            if notify:
-                self.notifier.notify("restore", f"Restore started: {volume}", f"Restoring {filename} into {volume}", "warning")
-            if archive.is_encrypted_file(path) and not self.keyring.available:
-                raise ManagerError("This backup is encrypted but no encryption key is configured.")
-            for c in self.docker.containers_using(volume):
-                if c["status"] == "running":
-                    task.add_log(f"Stopping container {c['name']}")
-                    if self.docker.stop_container(c["id"]):
-                        stopped.append(c)
-                    else:
-                        raise ManagerError(f"Could not stop container {c['name']}; restore aborted.")
-            task.set_progress(phase="clearing")
-            task.add_log("Clearing volume")
-            total = os.path.getsize(path)
-            task.set_progress(phase="restoring", bytes=0, total=total)
-            archive.restore_backup(self.docker, self.keyring, volume, path, clear=True,
-                                   progress=lambda n: task.set_progress(bytes=n))
-            msg = f"Restore of {filename} into {volume} completed in {time.time() - started:.1f}s"
-            task.add_log(msg)
-            self.event("success", "restore.completed", msg, volume=volume, backup=filename, data={"duration": time.time() - started})
-            if notify:
-                self.notifier.notify("restore", f"Restore completed: {volume}", msg, "success")
-            return {"volume": volume, "filename": filename}
-        except Exception as e:
-            msg = f"Restore of {filename} into {volume} failed: {e}"
-            self.event("error", "restore.failed", msg, volume=volume, backup=filename)
-            if notify:
-                self.notifier.notify("restore", f"Restore failed: {volume}", msg, "error")
-            raise
-        finally:
-            for c in stopped:
-                task.add_log(f"Starting container {c['name']}")
-                if not self.docker.start_container(c["id"]):
-                    self.event("error", "container.start_failed", f"Container {c['name']} did not start after restore", volume=volume)
-            lock.release()
+            usage = self.volume_usage(volume, max_age=60)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Size of %s unknown, saving it without a space check: %s", volume, e)
+            usage = None
+        free = self.disk_usage().get("free")
+        need = int((usage or 0) * self.compression_ratios().get(volume, 1.0)) + 64 * 1024 ** 2
+        if usage and free is not None and free < need:
+            raise ManagerError(f"Not enough disk space to save the current content of {volume} first ({_fmt_bytes(free)} free, up to {_fmt_bytes(need)} needed). "
+                               "Free some space, or restore without a safety copy. Nothing was changed.")
+        task.set_progress(phase="saving current content", bytes=0, total=None, volume=volume)
+        task.add_log(f"Saving the current content of {volume}")
+        opts = {"encrypt": self.keyring.available, "compression_level": 3, "incremental": False}
+        res = self._write_archive(task, volume, method, containers, opts, self._free_ts([volume]))
+        self._register(res, containers, opts, SAFETY)
+        return Path(res.path)
+
+    def expire_safety_copies(self) -> int:
+        cutoff = time.time() - int(self.general()["safety_keep_days"]) * 86400
+        n = 0
+        for b in self.list_backups():
+            if b["source"] == SAFETY and b["created_at"] < cutoff:
+                self.delete_backup(b["path"])
+                n += 1
+        return n
 
     def start_verify(self, path: str) -> Task:
         p = self.resolve_backup_path(path)
         volume = p.parent.name
 
         def run(task: Task) -> dict:
-            task.set_progress(phase="verifying", bytes=0, total=p.stat().st_size)
+            task.set_progress(phase="verifying", bytes=0, total=archive.progress_total(p))
             res = archive.verify_backup(p, self.keyring, progress=lambda n: task.set_progress(bytes=n))
-            meta = archive.read_meta(p) or {}
-            meta.update({"verified_at": time.time(), "verify": res})
-            row = self.db.one("SELECT meta FROM backups WHERE path=?", (str(p),))
-            stored = json.loads(row["meta"]) if row and row["meta"] else {}
-            stored.update({"verified_at": meta["verified_at"], "verify": res, "files": res.get("files")})
-            self.db.execute("UPDATE backups SET meta=? WHERE path=?", (json.dumps(stored), str(p)))
-            if res["ok"]:
-                self.event("success", "backup.verified", f"Verified {p.name}: {res['files']} files, {_fmt_bytes(res['bytes'])}", volume=volume, backup=p.name, data=res)
-            else:
-                self.event("error", "backup.verify_failed", f"Verification of {p.name} failed: {res.get('error')}", volume=volume, backup=p.name, data=res)
+            self.record_verify(p, res)
+            if not res["ok"]:
                 raise ManagerError(res.get("error") or "verification failed")
             return res
 
         return self.tasks.submit("verify", f"Verify {p.name} ({volume})", run, volume=volume)
 
+    def record_verify(self, p: Path, res: dict) -> None:
+        volume = p.parent.name
+        row = self.db.one("SELECT meta FROM backups WHERE path=?", (str(p),))
+        stored = json.loads(row["meta"]) if row and row["meta"] else {}
+        stored.update({"verified_at": time.time(), "verify": res, "files": res.get("files")})
+        self.db.execute("UPDATE backups SET meta=? WHERE path=?", (json.dumps(stored), str(p)))
+        if res["ok"]:
+            self.event("success", "backup.verified", f"Verified {p.name}: {res['files']} files, {_fmt_bytes(res['bytes'])}", volume=volume, backup=p.name, data=res)
+            return
+        self.event("error", "backup.verify_failed", f"Verification of {p.name} failed: {res.get('error')}", volume=volume, backup=p.name, data=res)
+        if archive.is_incremental(p):
+            self.distrust_chunks(volume)
+
+    def distrust_chunks(self, volume: str) -> None:
+        """Stored chunks of this volume may be damaged: the next incremental backup stores everything anew."""
+        cur = self.db.get_setting("chunks_distrust", []) or []
+        if volume not in cur:
+            self.db.set_setting("chunks_distrust", cur + [volume])
+
+    # ------------------------------------------------------------------- delete
+    def _delete_files(self, p: Path) -> int:
+        """Remove a local backup, its sidecar and the packs nothing else needs. Caller holds the volume lock
+        for incremental backups. Returns the bytes freed."""
+        packs: list[str] = []
+        try:
+            packs = archive.required_packs(p, self.keyring)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Packs of %s unknown, leaving them in place: %s", p, e)
+        freed = p.stat().st_size if p.is_file() else 0
+        p.unlink(missing_ok=True)
+        Path(archive.meta_path_for(p)).unlink(missing_ok=True)
+        self.db.execute("DELETE FROM backups WHERE path=?", (str(p),))
+        self.db.execute("DELETE FROM uploads WHERE path=?", (str(p),))
+        self.db.execute("DELETE FROM retries WHERE kind='upload' AND substr(key, 1, ?) = ?", (len(str(p)) + 1, f"{p}|"))
+        if packs:
+            needed: set[str] = set()
+            try:
+                for other in p.parent.iterdir():
+                    if archive.is_incremental(other):
+                        needed.update(archive.required_packs(other, self.keyring))
+            except Exception as e:  # noqa: BLE001
+                log.warning("Not removing data files of %s: another index is unreadable (%s)", p.name, e)
+                return freed
+            for name in set(packs) - needed:
+                f = p.parent / name
+                if f.is_file():
+                    freed += f.stat().st_size
+                    f.unlink()
+        return freed
+
+    def _delete_on_remote(self, remote: Remote, volume: str, filename: str) -> None:
+        """Remove a backup from a remote, including the packs no other backup there needs."""
+        with remote.session():
+            if not archive.is_incremental(filename):
+                remote.delete(volume, filename)
+                remote.delete(volume, filename + archive.META_EXT)
+                return
+
+            def packs_of(name: str) -> list[str] | None:
+                try:
+                    raw = remote.read_small_file(volume, name + archive.META_EXT, limit=32 * 1024 * 1024)
+                    packs = json.loads(raw).get("packs") if raw else None
+                    return packs if isinstance(packs, list) and all(chunks.is_pack_name(str(n)) for n in packs) else None
+                except ValueError:
+                    return None
+
+            with self._remote_lock(volume):
+                mine = packs_of(filename)
+                remote.delete(volume, filename)
+                remote.delete(volume, filename + archive.META_EXT)
+                if not mine:
+                    return
+                needed: set[str] = set()
+                for f in remote.list_volume(volume):
+                    if archive.is_incremental(f.name):
+                        other = packs_of(f.name)
+                        if other is None:
+                            log.warning("Not removing remote data files of %s: sidecar of %s is unreadable", filename, f.name)
+                            return
+                        needed.update(other)
+                for name in set(mine) - needed:
+                    remote.delete(volume, name)
+
     def delete_backup(self, path: str, delete_remote: bool = False) -> dict:
         p = self.resolve_backup_path(path)
         volume = p.parent.name
         remote_results: dict[str, str] = {}
-        if delete_remote:
-            for u in self.db.query("SELECT remote_id FROM uploads WHERE path=? AND status='synced'", (str(p),)):
-                rid = u["remote_id"]
-                try:
-                    remote = self.build_remote(rid)
-                    with remote.session():
-                        remote.delete(volume, p.name)
-                        remote.delete(volume, p.name + archive.META_EXT)
-                    remote_results[rid] = "deleted"
-                except Exception as e:  # noqa: BLE001
-                    remote_results[rid] = f"failed: {e}"
-                    self.event("warning", "remote.delete_failed", f"Could not delete {p.name} on remote {rid}: {e}", volume=volume, remote_id=rid, backup=p.name)
-        size = p.stat().st_size
-        p.unlink()
-        meta_p = Path(archive.meta_path_for(p))
-        if meta_p.is_file():
-            meta_p.unlink()
-        self.db.execute("DELETE FROM backups WHERE path=?", (str(p),))
-        self.db.execute("DELETE FROM uploads WHERE path=?", (str(p),))
+        if archive.is_incremental(p):   # a running backup may be about to reference the same packs
+            with self._locked([volume], timeout=5):
+                remotes = self._synced_remotes(p) if delete_remote else []
+                size = self._delete_files(p)
+        else:
+            remotes = self._synced_remotes(p) if delete_remote else []
+            size = self._delete_files(p)
+        for rid in remotes:
+            try:
+                self._delete_on_remote(self.build_remote(rid), volume, p.name)
+                remote_results[rid] = "deleted"
+            except Exception as e:  # noqa: BLE001
+                remote_results[rid] = f"failed: {e}"
+                self.event("warning", "remote.delete_failed", f"Could not delete {p.name} on remote {rid}: {e}", volume=volume, remote_id=rid, backup=p.name)
         self.event("info", "backup.deleted", f"Deleted {p.name} ({_fmt_bytes(size)})", volume=volume, backup=p.name, data={"size": size, "remote": remote_results})
         return {"deleted": str(p), "size": size, "remote": remote_results}
 
+    def _synced_remotes(self, p: Path) -> list[str]:
+        return [u["remote_id"] for u in self.db.query("SELECT remote_id FROM uploads WHERE path=? AND status='synced'", (str(p),))]
+
+    # ---------------------------------------------------------------- retention
+    def _select(self, stamps: list[float], policy: dict, min_keep: int = 1) -> set[int]:
+        return retention.select(stamps, policy, tz=self.settings.timezone, min_keep=min_keep)
+
     def prune(self, volume: str, *, keep_seconds: int = 0, keep_max: int = 0, dry_run: bool = False,
-              delete_remote: bool = False, min_keep: int = 1) -> dict:
-        if keep_seconds <= 0 and keep_max <= 0:
+              delete_remote: bool = False, min_keep: int = 1, policy: dict | None = None) -> dict:
+        policy = policy or retention.normalize({"keep_seconds": keep_seconds, "keep_max": keep_max})
+        if not retention.is_active(policy):
             return {"deleted": [], "kept": 0, "bytes": 0}
-        backups = self.list_backups(volume)  # newest first
-        now = time.time()
-        victims = []
-        for idx, b in enumerate(backups):
-            if idx < min_keep:
-                continue
-            too_old = keep_seconds > 0 and (now - b["created_at"]) > keep_seconds
-            too_many = keep_max > 0 and idx >= keep_max
-            if too_old or too_many:
-                victims.append(b)
+        # members of a stack backup only go together with their set (Stacks.prune)
+        backups = [b for b in self.list_backups(volume) if b["source"] != SAFETY and not b["meta"].get("set")]  # newest first
+        gone = self._select([b["created_at"] for b in backups], policy, min_keep)
+        return self._prune_files([b for i, b in enumerate(backups) if i in gone], len(backups), volume, dry_run=dry_run, delete_remote=delete_remote)
+
+    def _prune_files(self, victims: list[dict], total: int, label: str, *, dry_run: bool, delete_remote: bool, volume: str | None = None) -> dict:
         freed = 0
         deleted = []
         for b in victims:
-            if dry_run:
-                deleted.append({"path": b["path"], "filename": b["filename"], "size": b["size"], "created_at": b["created_at"]})
-                freed += b["size"]
+            size = b["stored"]
+            if not dry_run:
+                try:
+                    size = self.delete_backup(b["path"], delete_remote=delete_remote)["size"]
+                except Exception as e:  # noqa: BLE001
+                    self.event("error", "prune.failed", f"Could not delete {b['filename']}: {e}", volume=b["volume"], backup=b["filename"])
+                    continue
+            deleted.append({"path": b["path"], "filename": b["filename"], "volume": b["volume"], "size": size, "created_at": b["created_at"]})
+            freed += size
+        if deleted and not dry_run:
+            msg = f"Pruned {len(deleted)} backup(s) of {label}, freed {_fmt_bytes(freed)}"
+            self.event("info", "prune.completed", msg, volume=victims[0]["volume"], data={"count": len(deleted), "bytes": freed, "remote": delete_remote})
+            self.notifier.notify("prune", f"Pruned {label}", msg, "info")
+            self.storage_sample()
+        return {"deleted": deleted, "kept": total - len(deleted), "bytes": freed}
+
+    def _remote_meta(self, remote: Remote, volume: str, filename: str) -> dict:
+        """Set, stack and origin of a file on a remote: from the local record, else from its sidecar there."""
+        key = (remote.info.id, volume, filename)
+        if key not in self._remote_meta_cache:
+            row = self.db.one("SELECT meta FROM backups WHERE path=?", (str(self.settings.backup_dir / volume / filename),))
+            meta = json.loads(row["meta"]) if row and row["meta"] else None
+            if not meta:
+                try:
+                    raw = remote.read_small_file(volume, filename + archive.META_EXT, limit=32 * 1024 * 1024)
+                    meta = json.loads(raw) if raw else {}
+                except ValueError:
+                    meta = {}
+            if len(self._remote_meta_cache) > 20000:
+                self._remote_meta_cache.clear()
+            self._remote_meta_cache[key] = {k: meta.get(k) for k in ("set", "stack", "set_volumes", "instance")}
+        return self._remote_meta_cache[key]
+
+    def prune_remotes(self, volumes: list[str], policy: dict, remote_ids: list[str], *, stack: str | None = None, log=None) -> int:
+        """Apply a retention policy to what is stored on the remotes, whether or not it still exists locally.
+
+        With ``stack`` only that stack's sets are looked at, and they go as a whole; without it only backups
+        that belong to no set."""
+        count = 0
+        if not retention.is_active(policy):
+            return 0
+        own = self.instance_name()
+        for rid in remote_ids:
+            r = self.get_remote(rid)
+            if not r or not r["enabled"]:
                 continue
             try:
-                res = self.delete_backup(b["path"], delete_remote=delete_remote)
-                deleted.append({"path": b["path"], "filename": b["filename"], "size": res["size"], "created_at": b["created_at"]})
-                freed += res["size"]
+                remote = self.build_remote(rid)
+                with remote.session():
+                    groups: dict[str, dict] = {}
+                    for v in volumes:
+                        for f in remote.list_volume(v):
+                            ts = archive.parse_backup_filename(f.name)[0] if archive.is_backup_filename(f.name) else None
+                            if ts is None:
+                                continue
+                            meta = self._remote_meta(remote, v, f.name)
+                            if meta["stack"] != stack or (remote.instance is None and meta["instance"] not in (None, own)):
+                                continue   # another schedule's backup, or another server sharing this folder
+                            g = groups.setdefault(meta["set"] or f.name, {"ts": ts.timestamp(), "files": [], "want": set(meta["set_volumes"] or [v])})
+                            g["files"].append((v, f.name))
+                    items = sorted(groups.values(), key=lambda g: g["ts"], reverse=True)
+                    full = next((i for i, g in enumerate(items) if g["want"] <= {v for v, _ in g["files"]}), None)
+                    for i in sorted(self._select([g["ts"] for g in items], policy) - {full}):
+                        for v, name in items[i]["files"]:
+                            self._delete_on_remote(remote, v, name)
+                            path = self.settings.backup_dir / v / name
+                            if path.is_file():
+                                self._set_upload_status(str(path), rid, "pruned")   # sync must not bring it back
+                            count += 1
             except Exception as e:  # noqa: BLE001
-                self.event("error", "prune.failed", f"Could not delete {b['filename']}: {e}", volume=volume, backup=b["filename"])
-        if deleted and not dry_run:
-            msg = f"Pruned {len(deleted)} backup(s) of {volume}, freed {_fmt_bytes(freed)}"
-            self.event("info", "prune.completed", msg, volume=volume, data={"count": len(deleted), "bytes": freed, "remote": delete_remote})
-            self.notifier.notify("prune", f"Pruned {volume}", msg, "info")
-            self.storage_sample()
-        return {"deleted": deleted, "kept": len(backups) - len(deleted), "bytes": freed}
+                self.event("warning", "remote.prune_failed", f"Could not apply retention on {r['name']}: {e}", remote_id=rid)
+                if log:
+                    log(f"Retention on {r['name']} failed: {e}")
+        if count:
+            self.event("info", "prune.remote", f"Removed {count} old backup file(s) of {', '.join(volumes)} from remotes", data={"count": count})
+        return count
+
+    def apply_retention(self, task: Task, sched: dict, volumes: list[str], prune_local, *, stack: str | None = None) -> int:
+        """Retention after a scheduled run. ``prune_local(policy, delete_remote)`` handles the local side."""
+        own_remote = sched.get("remote_retention")
+        n = 0
+        local = policy_of(sched)
+        if retention.is_active(local):
+            task.add_log(f"Applying retention: {retention.describe(local)}")
+            n = len(prune_local(local, bool(sched["prune_remote"]) and not own_remote)["deleted"])
+        if own_remote:
+            task.add_log(f"Applying retention on remotes: {retention.describe(own_remote)}")
+            self.prune_remotes(volumes, own_remote, sched["remotes"], stack=stack, log=task.add_log)
+        return n
+
+    def preview_retention(self, volume: str, policy: dict) -> dict:
+        """Which of today's backups a policy would keep (for the schedule dialog)."""
+        try:
+            pol = retention.normalize(policy)
+        except ValueError as e:
+            raise ManagerError(str(e)) from e
+        backups = [b for b in self.list_backups(volume) if b["source"] != SAFETY and not b["meta"].get("set")]
+        gone = self._select([b["created_at"] for b in backups], pol)
+        return {"describe": retention.describe(pol), "total": len(backups), "delete": len(gone),
+                "bytes": sum(b["stored"] for i, b in enumerate(backups) if i in gone)}
 
     def save_uploaded_backup(self, volume: str, file_storage) -> dict:
         if not valid_volume_name(volume):
@@ -805,6 +1416,8 @@ class Manager:
         filename = os.path.basename(file_storage.filename or "")
         if not archive.is_backup_filename(filename) or "/" in filename or filename.startswith("."):
             raise ManagerError("Only .tar.gz or .tar.gz.enc backup files are accepted.")
+        if archive.is_incremental(filename):
+            raise ManagerError("This is only the index of an incremental backup. Download the backup in Dockbare instead: that gives a complete .tar.gz.")
         ts, _ = archive.parse_backup_filename(filename)
         if ts is None:
             filename = archive.make_filename(encrypted=filename.endswith(archive.ENC_EXT))
@@ -831,7 +1444,7 @@ class Manager:
         summary = {"uploaded": 0, "failed": 0, "already": 0, "remotes": {}}
         for r in remotes:
             rid = r["id"]
-            pending = [b for b in backups if b["uploads"].get(rid, {}).get("status") != "synced"]
+            pending = [b for b in backups if b["source"] != SAFETY and b["uploads"].get(rid, {}).get("status") not in ("synced", "pruned")]
             if task:
                 task.add_log(f"{r['name']}: {len(pending)} backup(s) to check")
             if not pending:
@@ -850,6 +1463,7 @@ class Manager:
                             rsize = None
                         if rsize is not None and rsize == b["size"]:
                             self._set_upload_status(b["path"], rid, "synced")
+                            self._clear_retry("upload", f"{b['path']}|{rid}")
                             summary["already"] += 1
                             continue
                         res = self._upload_backup(b["path"], b["volume"], b["filename"], [rid], task, {rid: remote})
@@ -894,6 +1508,11 @@ class Manager:
         "notify": True,
         "prune_remote": True,
         "enabled": True,
+        "method": "files",           # files | sqlite | dump
+        "incremental": False,
+        "retention": "simple",       # simple (keep_seconds, keep_max) | tiered (the five below)
+        "keep_last": 0, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0, "keep_yearly": 0,
+        "remote_retention": None,    # own policy for the remotes; None = follow the local one (prune_remote)
     }
 
     def _normalize_schedule(self, volume: str, cfg: dict, existing: dict | None = None) -> dict:
@@ -921,8 +1540,17 @@ class Manager:
         valid = {r["id"] for r in self.list_remotes()}
         s["remotes"] = [r for r in (s.get("remotes") or []) if r in valid]
         s["encrypt"] = None if s.get("encrypt") is None else bool(s["encrypt"])
-        for b in ("stop_containers", "notify", "prune_remote", "enabled"):
+        for b in ("stop_containers", "notify", "prune_remote", "enabled", "incremental"):
             s[b] = bool(s.get(b))
+        if s.get("method") not in self.METHODS:
+            raise ManagerError("Unknown backup method.")
+        s["retention"] = "tiered" if s.get("retention") == "tiered" else "simple"
+        try:
+            pol = retention.normalize(policy_of(s))
+            s.update({k: pol[k] for k in retention.FIELDS})
+            s["remote_retention"] = retention.normalize(s["remote_retention"]) if isinstance(s.get("remote_retention"), dict) else None
+        except (ValueError, TypeError) as e:
+            raise ManagerError(str(e)) from e
         return s
 
     def list_schedules(self) -> list[dict]:
@@ -932,7 +1560,9 @@ class Manager:
         return out
 
     def _schedule_row(self, row) -> dict:
-        cfg = json.loads(row["config"])
+        cfg = {**self.SCHEDULE_DEFAULTS, **json.loads(row["config"])}
+        cfg["retention_str"] = retention.describe(policy_of(cfg))
+        cfg["remote_retention_str"] = retention.describe(cfg["remote_retention"]) if cfg["remote_retention"] else None
         cfg["volume"] = row["volume"]
         cfg["enabled"] = bool(row["enabled"])
         cfg["created_at"] = row["created_at"]
@@ -958,6 +1588,9 @@ class Manager:
     def save_schedule(self, volume: str, cfg: dict) -> dict:
         if not valid_volume_name(volume):
             raise ManagerError("Invalid volume name.")
+        stack = self.stacks.covering(volume) if self.stacks else None
+        if stack:
+            raise ManagerError(f"Volume '{volume}' is already backed up by the schedule of stack '{stack}'.")
         existing = self.get_schedule(volume)
         s = self._normalize_schedule(volume, cfg, existing)
         self._store_schedule(volume, s)
@@ -972,6 +1605,7 @@ class Manager:
             self.scheduler.remove_job(f"backup:{volume}")
         except Exception:  # noqa: BLE001
             pass
+        self._clear_retry("backup", volume)
         self.event("info", "schedule.deleted", f"Schedule for {volume} removed", volume=volume)
 
     def toggle_schedule(self, volume: str, enabled: bool) -> dict:
@@ -983,6 +1617,13 @@ class Manager:
         self.event("info", "schedule.toggled", f"Schedule for {volume} {'resumed' if enabled else 'paused'}", volume=volume)
         return self.get_schedule(volume)
 
+    def trigger_for(self, cfg: dict):
+        if cfg.get("mode") == "daily":
+            hh, mm = cfg["time"].split(":")
+            dow = ",".join(str(d) for d in cfg.get("weekdays", range(7)))
+            return CronTrigger(day_of_week=dow, hour=int(hh), minute=int(mm), timezone=self.settings.timezone)
+        return IntervalTrigger(seconds=max(60, int(cfg.get("interval_seconds") or 86400)))
+
     def _install_schedule_job(self, volume: str, cfg: dict) -> None:
         job_id = f"backup:{volume}"
         try:
@@ -991,15 +1632,9 @@ class Manager:
             pass
         if not cfg.get("enabled", True):
             return
-        if cfg.get("mode") == "daily":
-            hh, mm = cfg["time"].split(":")
-            dow = ",".join(str(d) for d in cfg.get("weekdays", range(7)))
-            trigger = CronTrigger(day_of_week=dow, hour=int(hh), minute=int(mm), timezone=self.settings.timezone)
-        else:
-            trigger = IntervalTrigger(seconds=max(60, int(cfg.get("interval_seconds") or 86400)))
-        self.scheduler.add_job(self._scheduled_backup, trigger, args=[volume], id=job_id, replace_existing=True)
+        self.scheduler.add_job(self._scheduled_backup, self.trigger_for(cfg), args=[volume], id=job_id, replace_existing=True)
 
-    def _scheduled_backup(self, volume: str) -> None:
+    def _scheduled_backup(self, volume: str, attempt: int = 0) -> None:
         s = self.get_schedule(volume)
         if not s or not s["enabled"]:
             return
@@ -1012,13 +1647,11 @@ class Manager:
             return
         opts = self._resolve_backup_options(volume, remotes=s["remotes"], encrypt=s["encrypt"],
                                             stop_containers=s["stop_containers"], notify=s["notify"])
+        opts["retry"] = ("backup", volume, attempt)
 
         def run(task: Task) -> dict:
             res = self._do_backup(task, volume, opts, "schedule")
-            if s["keep_seconds"] > 0 or s["keep_max"] > 0:
-                task.add_log("Applying retention")
-                pr = self.prune(volume, keep_seconds=s["keep_seconds"], keep_max=s["keep_max"], delete_remote=s["prune_remote"])
-                res["pruned"] = len(pr["deleted"])
+            res["pruned"] = self.apply_retention(task, s, [volume], lambda policy, rem: self.prune(volume, policy=policy, delete_remote=rem))
             return res
 
         self.tasks.submit("backup", f"Scheduled backup {volume}", run, volume=volume, meta={"source": "schedule"})
@@ -1030,8 +1663,8 @@ class Manager:
 
     # --------------------------------------------------------------- overview
     def storage_sample(self) -> dict:
-        row = self.db.one("SELECT COALESCE(SUM(size),0) AS total, COUNT(*) AS n FROM backups")
-        total, n = int(row["total"]), int(row["n"])
+        self.scan_backups()
+        total, n = self.stored_bytes(), int(self.db.one("SELECT COUNT(*) AS n FROM backups")["n"])
         self.db.add_storage_sample(total, n)
         return {"total_bytes": total, "backup_count": n}
 
@@ -1059,7 +1692,7 @@ class Manager:
         agg: dict[str, list[int]] = {}
         for b in self.list_backups():
             raw = (b.get("meta") or {}).get("raw_bytes")
-            if raw:
+            if raw and b["format"] == "full" and b["meta"].get("kind", "files") == "files":
                 a = agg.setdefault(b["volume"], [0, 0])
                 a[0] += b["size"]
                 a[1] += int(raw)
@@ -1083,13 +1716,14 @@ class Manager:
     def storage_forecast(self, days: int = 30) -> dict:
         """Projected local usage after `days` of scheduled backups with retention applied."""
         backups = self.list_backups()
-        current = sum(b["size"] for b in backups)
+        current = self.stored_bytes()
         by_vol: dict[str, list[int]] = {}
         for b in backups:
-            by_vol.setdefault(b["volume"], []).append(b["size"])
+            by_vol.setdefault(b["volume"], []).append(b["stored"])
         projected = current
         unknown = []
-        for sch in self.list_schedules():
+        plans = self.list_schedules() + (self.stacks.as_volume_schedules() if self.stacks else [])
+        for sch in plans:
             if not sch["enabled"]:
                 continue
             v = sch["volume"]
@@ -1103,18 +1737,8 @@ class Manager:
             if avg is None:
                 unknown.append(v)
                 continue
-            if sch["mode"] == "daily":
-                runs = days * (len(sch.get("weekdays") or range(7)) / 7)
-                interval = 86400
-            else:
-                interval = max(60, int(sch["interval_seconds"]))
-                runs = days * 86400 / interval
-            keep = runs
-            if sch["keep_max"]:
-                keep = min(keep, sch["keep_max"])
-            if sch["keep_seconds"]:
-                keep = min(keep, sch["keep_seconds"] / interval + 1)
-            keep = max(1, keep)
+            per_day = len(sch.get("weekdays") or range(7)) / 7 if sch["mode"] == "daily" else 86400 / max(60, int(sch["interval_seconds"]))
+            keep = retention.expected_count(policy_of(sch), per_day, days)
             # steady state: `keep` archives of this volume instead of what is there now
             projected += avg * keep - sum(sizes or [])
         return {"current": current, "projected": int(max(projected, 0)), "days": days, "unknown": unknown, "disk": self.disk_usage()}
@@ -1129,11 +1753,14 @@ class Manager:
         for b in backups:
             by_vol.setdefault(b["volume"], []).append(b)
         schedules = {s["volume"]: s for s in self.list_schedules()}
+        in_stack = self.stacks.by_volume() if self.stacks else {}
         active = {t.volume: t.to_dict() for t in self.tasks.list(active_only=True) if t.volume}
         for v in volumes:
-            vb = by_vol.get(v["name"], [])
+            vb = [b for b in by_vol.get(v["name"], []) if b["source"] != SAFETY]
             v["backup_count"] = len(vb)
-            v["backup_bytes"] = sum(b["size"] for b in vb)
+            v["backup_bytes"] = sum(b["stored"] for b in vb)
+            v["stack"] = in_stack.get(v["name"])
+            v["engine"] = next((c.get("engine") for c in v["containers"] if c.get("engine")), None)
             v["last_backup"] = vb[0] if vb else None
             v["schedule"] = schedules.get(v["name"])
             v["active_task"] = active.get(v["name"])
@@ -1141,7 +1768,7 @@ class Manager:
         for name in orphan_volumes:
             vb = by_vol[name]
             volumes.append({"name": name, "missing": True, "containers": [], "backup_count": len(vb),
-                            "backup_bytes": sum(b["size"] for b in vb), "last_backup": vb[0], "schedule": schedules.get(name), "active_task": active.get(name)})
+                            "backup_bytes": sum(b["stored"] for b in vb), "last_backup": vb[0], "schedule": schedules.get(name), "active_task": active.get(name)})
         return volumes
 
     def overdue_schedules(self, now: float | None = None) -> list[str]:
@@ -1149,9 +1776,12 @@ class Manager:
         now = now or time.time()
         last: dict[str, float] = {}
         for b in self.list_backups():
+            if b["source"] == SAFETY:
+                continue
             last[b["volume"]] = max(last.get(b["volume"], 0), b["created_at"])
         out = []
-        for s in self.list_schedules():
+        plans = self.list_schedules() + (self.stacks.as_volume_schedules() if self.stacks else [])
+        for s in plans:
             if not s["enabled"]:
                 continue
             expected = s["interval_seconds"] if s["mode"] == "interval" else 86400 * (7 if len(s.get("weekdays") or []) < 7 else 1)
@@ -1161,13 +1791,45 @@ class Manager:
                 out.append(s["volume"])
         return out
 
+    # ----------------------------------------------------------------- coverage
+    def coverage(self) -> dict:
+        """Volumes that running containers use but no active schedule backs up."""
+        ignored = set(self.db.get_setting("coverage_ignored", []) or [])
+        planned = {s["volume"] for s in self.list_schedules() if s["enabled"]}
+        if self.stacks:
+            planned |= {s["volume"] for s in self.stacks.as_volume_schedules() if s["enabled"]}
+        names = self.docker.volume_names()   # leaves out Dockbare's own volumes
+        own = self._own_id()
+        open_, skipped, anonymous = [], [], 0
+        for name, containers in sorted(self.docker.container_map().items()):
+            running = [c for c in containers if c["status"] == "running" and c["id"] != own]
+            if name not in names or name in planned or not running:
+                continue
+            if ANON_VOLUME.match(name):
+                anonymous += 1   # its name changes with the container, so a schedule would not follow it
+                continue
+            item = {"volume": name, "containers": [c["name"] for c in running], "project": next((c["project"] for c in running if c.get("project")), None),
+                    "engine": next((c.get("engine") for c in running if c.get("engine")), None)}
+            (skipped if name in ignored else open_).append(item)
+        return {"unprotected": open_, "ignored": skipped, "anonymous": anonymous}
+
+    def ignore_coverage(self, volume: str, ignored: bool) -> dict:
+        if not valid_volume_name(volume):
+            raise ManagerError("Invalid volume name.")
+        cur = set(self.db.get_setting("coverage_ignored", []) or [])
+        cur = cur | {volume} if ignored else cur - {volume}
+        self.db.set_setting("coverage_ignored", sorted(cur))
+        self.event("info", "settings.saved", f"Volume {volume} {'needs no backup (marked by you)' if ignored else 'is checked for a backup schedule again'}", volume=volume)
+        return self.coverage()
+
     def overview(self) -> dict:
-        backups = self.list_backups()
-        total = sum(b["size"] for b in backups)
+        backups = [b for b in self.list_backups() if b["source"] != SAFETY]
+        total = self.stored_bytes()
         encrypted = sum(1 for b in backups if b["encrypted"])
         remotes = self.list_remotes()
         schedules = self.list_schedules()
-        next_runs = [s["next_run"] for s in schedules if s.get("next_run")]
+        stacks = self.stacks.list_schedules() if self.stacks else []
+        next_runs = [s["next_run"] for s in schedules + stacks if s.get("next_run")]
         try:
             volume_names = self.docker.volume_names()
             docker_ok = True
@@ -1178,7 +1840,10 @@ class Manager:
         return {
             "app": {"version": __version__, "hostname": self.hostname, "instance": self.instance_name(), "started_at": self.started_at, "timezone": self.settings.timezone},
             "docker": {"ok": docker_ok, **(self.docker.info() if docker_ok else {})},
-            "volumes": {"total": len(volume_names), "protected": len(protected), "scheduled": len([s for s in schedules if s["enabled"]])},
+            "volumes": {"total": len(volume_names), "protected": len(protected), "scheduled": len({s["volume"] for s in schedules + (self.stacks.as_volume_schedules() if self.stacks else []) if s["enabled"]})},
+            "coverage": self.coverage() if docker_ok else None,
+            "retries": [{k: r[k] for k in ("kind", "attempt", "due", "error")} | {"name": os.path.basename(r["data"].get("path", "")) or r["key"]} for r in self.list_retries()],
+            "restore_tests": self.restore_tests.summary() if self.restore_tests else None,
             "backups": {"count": len(backups), "bytes": total, "encrypted": encrypted},
             "disk": self.disk_usage(),
             "remotes": [{"id": r["id"], "name": r["name"], "type": r["type"], "enabled": r["enabled"], "health": r["health"]} for r in remotes],
@@ -1216,6 +1881,7 @@ class Manager:
             self.scan_backups()
             self.storage_sample()
             self.docker.cleanup_helpers()
+            self.expire_safety_copies()
             n = self.db.prune_events(int(self.general().get("events_keep_days", 365)))
             if self.uptime:
                 self.uptime.housekeeping()

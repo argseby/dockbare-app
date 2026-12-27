@@ -88,6 +88,8 @@ class Settings:
     env_remotes: list = field(default_factory=list)
     env_file_vars: dict = field(default_factory=dict)
     env_peers: list = field(default_factory=list)
+    muffin_url: str | None = None
+    muffin_secret: str | None = None
     testing: bool = False
     host_proc: str = "/proc"
     host_disks: list = field(default_factory=list)
@@ -136,8 +138,10 @@ REMOTE_ENV_FIELDS = {
     "PATH": "base_path", "TLS": "tls", "PASSIVE": "passive", "NAT_FIX": "nat_pasv_fix", "VERIFY_TLS": "verify_tls",
     "PRIVATE_KEY": "private_key", "PRIVATE_KEY_FILE": "private_key_file", "KEY_PASSPHRASE": "key_passphrase",
     "HOST_KEY": "host_key_fingerprint", "INSTANCE_DIR": "instance_dir", "ENABLED": "enabled",
+    "BUCKET": "bucket", "REGION": "region", "PATH_STYLE": "path_style", "LOCK_DAYS": "lock_days", "LOCK_MODE": "lock_mode",
+    "STORAGE_CLASS": "storage_class",
 }
-_BOOL_FIELDS = {"passive", "nat_pasv_fix", "verify_tls", "instance_dir", "enabled"}
+_BOOL_FIELDS = {"passive", "nat_pasv_fix", "verify_tls", "instance_dir", "enabled", "path_style"}
 
 
 def _remotes_from_env() -> list[dict]:
@@ -152,12 +156,13 @@ def _remotes_from_env() -> list[dict]:
         if not raw.get("host"):
             continue
         rtype = (raw.get("type") or "ftp").lower()
+        default_port = {"ftp": 21, "s3": 443}.get(rtype, 22)
         cfg: dict = {"host": raw["host"].strip(), "base_path": raw.get("base_path") or "/backups",
                      "username": raw.get("username") or "", "password": raw.get("password") or ""}
         try:
-            cfg["port"] = int(raw.get("port") or (21 if rtype == "ftp" else 22))
+            cfg["port"] = int(raw.get("port") or default_port)
         except ValueError:
-            cfg["port"] = 21 if rtype == "ftp" else 22
+            cfg["port"] = default_port
         for f in _BOOL_FIELDS:
             if f in raw:
                 cfg[f] = raw[f].strip().lower() in ("1", "true", "yes", "on")
@@ -168,6 +173,14 @@ def _remotes_from_env() -> list[dict]:
             cfg["tls_mode"] = "implicit" if tls == "implicit" else "explicit"
             cfg.setdefault("passive", True)
             cfg.setdefault("verify_tls", True)
+        elif rtype == "s3":
+            cfg.setdefault("verify_tls", True)
+            for f in ("bucket", "region", "lock_mode", "storage_class"):
+                cfg[f] = (raw.get(f) or "").strip()
+            try:
+                cfg["lock_days"] = int(raw.get("lock_days") or 0)
+            except ValueError:
+                log.warning("Invalid DOCKBARE_REMOTE_%d_LOCK_DAYS=%r", n, raw.get("lock_days"))
         else:
             key = raw.get("private_key") or ""
             if raw.get("private_key_file"):
@@ -362,6 +375,8 @@ def load_settings() -> Settings:
         env_remotes=_remotes_from_env(),
         env_file_vars=env_file_vars,
         env_peers=_peers_from_env(),
+        muffin_url=_env("MUFFIN_URL"),
+        muffin_secret=_env("MUFFIN_SECRET"),
         testing=_env_bool("TESTING", False),
         # Host metrics: /proc is mostly host-wide even inside a container; mounting the host's /proc
         # at /host/proc adds the host network counters. Extra paths add filesystems to the disk view.

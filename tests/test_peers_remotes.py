@@ -415,7 +415,7 @@ def test_config_snapshot_roundtrip(auth_client, app, fake_docker, monkeypatch, s
     assert r.status_code == 200 and r.data[:4] == b"DKBE" and r.headers["Content-Disposition"].endswith('.json.enc"')
     exported = r.data
     st = auth_client.get("/api/config/status").get_json()
-    assert st["encrypted"] and st["snapshot"]["counts"] == {"remotes": 1, "schedules": 1, "peers": 1, "monitors": 1}
+    assert st["encrypted"] and st["snapshot"]["counts"] == {"remotes": 1, "schedules": 1, "stacks": 0, "peers": 1, "monitors": 1}
     push = auth_client.post("/api/config/push").get_json()
     assert push["results"] == {rid: "ok"} and "/b/srv-a/_dockbare/config.json.enc" in MemRemote.store
     # recovery scan on a fresh installation finds the snapshot

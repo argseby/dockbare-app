@@ -68,7 +68,10 @@ class ConfigSync:
             "instance": m.instance_name(), "hostname": m.hostname,
             "general": m.general(),
             "remotes": remotes,
-            "schedules": [{k: v for k, v in s.items() if k not in ("next_run", "interval_str", "created_at", "updated_at")} for s in m.list_schedules()],
+            "schedules": [{k: v for k, v in s.items() if k not in ("next_run", "interval_str", "retention_str", "remote_retention_str", "created_at", "updated_at")} for s in m.list_schedules()],
+            "stacks": [{k: s[k] for k in (*m.SCHEDULE_DEFAULTS, "name", "project", "volumes", "methods")} for s in m.stacks.list_schedules()] if m.stacks else [],
+            "restore_tests": m.restore_tests.settings() if m.restore_tests else None,
+            "coverage_ignored": m.db.get_setting("coverage_ignored", []) or [],
             "notifications": notifications,
             "reports": m.reports.settings() if getattr(m, "reports", None) else None,
             "peers": peers,
@@ -108,7 +111,7 @@ class ConfigSync:
         return {
             "exported_at": doc.get("exported_at"), "instance": doc.get("instance"), "hostname": doc.get("hostname"),
             "app_version": doc.get("app_version"),
-            "counts": {"remotes": len(doc.get("remotes") or []), "schedules": len(doc.get("schedules") or []),
+            "counts": {"remotes": len(doc.get("remotes") or []), "schedules": len(doc.get("schedules") or []), "stacks": len(doc.get("stacks") or []),
                        "peers": len(doc.get("peers") or []), "monitors": len(doc.get("monitors") or {})},
             "channels": [k for k, v in (doc.get("notifications") or {}).items() if isinstance(v, dict) and v.get("enabled")],
         }
@@ -117,7 +120,7 @@ class ConfigSync:
     def apply(self, doc: dict, *, sections: list[str] | None = None) -> dict:
         """Import a snapshot. Rows configured through .env are never touched."""
         m = self.m
-        want = set(sections or ["general", "remotes", "schedules", "notifications", "reports", "peers", "monitors", "uptime", "metrics", "alert_rules", "utilities", "totp"])
+        want = set(sections or ["general", "remotes", "schedules", "stacks", "restore_tests", "coverage_ignored", "notifications", "reports", "peers", "monitors", "uptime", "metrics", "alert_rules", "utilities", "totp"])
         summary: dict = {}
         if "remotes" in want:
             n = 0
@@ -145,6 +148,21 @@ class ConfigSync:
                 except (ManagerError, KeyError) as e:
                     log.warning("Skipped schedule %s: %s", s.get("volume"), e)
             summary["schedules"] = n
+        if "stacks" in want and m.stacks and doc.get("stacks"):
+            n = 0
+            for s in doc["stacks"]:
+                try:
+                    m.stacks.save(s["name"], s)
+                    n += 1
+                except (ManagerError, KeyError, TypeError) as e:
+                    log.warning("Skipped stack %s: %s", s.get("name") if isinstance(s, dict) else s, e)
+            summary["stacks"] = n
+        if "restore_tests" in want and m.restore_tests and isinstance(doc.get("restore_tests"), dict):
+            m.restore_tests.save_settings(doc["restore_tests"])
+            summary["restore_tests"] = True
+        if "coverage_ignored" in want and isinstance(doc.get("coverage_ignored"), list):
+            cur = set(m.db.get_setting("coverage_ignored", []) or [])
+            m.db.set_setting("coverage_ignored", sorted(cur | {v for v in doc["coverage_ignored"] if isinstance(v, str)}))
         if "reports" in want and isinstance(doc.get("reports"), dict) and getattr(m, "reports", None):
             m.reports.save_settings(doc["reports"])
             summary["reports"] = True

@@ -72,13 +72,18 @@ def cmd_gen_secret(_args) -> int:
 
 
 def cmd_decrypt(args) -> int:
-    """Standalone decryption of a .tar.gz.enc file (no app needed)."""
-    from . import crypto
+    """Standalone decryption of a .tar.gz.enc file, or of an incremental backup's index (no app needed)."""
+    from . import archive, crypto
 
     key = os.environ.get("DOCKBARE_ENCRYPTION_KEY") or getpass.getpass("Encryption key: ")
     keyring = crypto.Keyring(key)
     src = args.input
-    dst = args.output or (src[:-4] if src.endswith(".enc") else src + ".dec")
+    if archive.is_incremental(src):
+        dst = args.output or os.path.join(os.path.dirname(src), archive.tarball_name(os.path.basename(src)))
+        stream = archive.export_stream(src, keyring, decrypt=True)   # needs the p-*.dkbp files next to the index
+    else:
+        dst, stream = None, None
+    dst = dst or args.output or (src[:-4] if src.endswith(".enc") else src + ".dec")
     if os.path.exists(dst) and not args.force:
         print(f"{dst} exists (use --force).", file=sys.stderr)
         return 1
@@ -93,9 +98,9 @@ def cmd_decrypt(args) -> int:
 
     try:
         with open(dst, "wb") as out:
-            for pt in crypto.decrypt_stream(chunks(), keyring):
+            for pt in stream or crypto.decrypt_stream(chunks(), keyring):
                 out.write(pt)
-    except crypto.CryptoError as e:
+    except (crypto.CryptoError, archive.ArchiveError) as e:
         print(f"Error: {e}", file=sys.stderr)
         try:
             os.remove(dst)
@@ -140,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     tp.add_argument("--secret", help="show the QR for an existing secret instead of generating one")
     tp.set_defaults(fn=cmd_totp_setup)
     sub.add_parser("gen-secret", help="print random values for DOCKBARE_SECRET_KEY / DOCKBARE_ENCRYPTION_KEY").set_defaults(fn=cmd_gen_secret)
-    dp = sub.add_parser("decrypt", help="decrypt a .tar.gz.enc backup without the app")
+    dp = sub.add_parser("decrypt", help="turn a .tar.gz.enc or incremental .tar.idx[.enc] backup into a plain .tar.gz without the app")
     dp.add_argument("input")
     dp.add_argument("output", nargs="?")
     dp.add_argument("--force", action="store_true")

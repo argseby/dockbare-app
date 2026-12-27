@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import time
-from pathlib import Path
 
 from . import archive
 from .dockerctl import DockerError, valid_volume_name
@@ -64,7 +63,7 @@ class Recovery:
                     ts, encrypted = archive.parse_backup_filename(f.name)
                     backups.append({
                         "filename": f.name, "size": f.size, "created_at": ts.timestamp() if ts else None,
-                        "encrypted": encrypted, "has_meta": (f.name + archive.META_EXT) in names,
+                        "encrypted": encrypted, "incremental": archive.is_incremental(f.name), "has_meta": (f.name + archive.META_EXT) in names,
                         "local": f.name in local_backups.get(volume, {}),
                     })
                 backups.sort(key=lambda b: (b["created_at"] or 0), reverse=True)
@@ -94,7 +93,7 @@ class Recovery:
                     "own_instance": instance == own,
                     "backups": backups,
                     "latest": latest,
-                    "meta": {k: meta.get(k) for k in ("hostname", "containers", "created_at", "size", "raw_bytes", "sha256", "app_version")} if meta else None,
+                    "meta": {k: meta.get(k) for k in ("hostname", "containers", "created_at", "size", "raw_bytes", "sha256", "app_version", "kind", "method", "stack")} if meta else None,
                     "local_volume": {
                         "exists": local is not None,
                         "containers": local["containers"] if local else [],
@@ -174,29 +173,13 @@ class Recovery:
                 task.add_log(f"[{idx}/{len(items)}] {(instance + '/') if instance else ''}{volume}/{filename} → {target}")
                 res = {"volume": volume, "filename": filename, "target_volume": target, "status": "pending"}
                 try:
-                    vdir = self.m.settings.backup_dir / volume
-                    vdir.mkdir(parents=True, exist_ok=True)
-                    local = vdir / filename
-                    rsize = remote.size(volume, filename, instance=instance)
-                    if rsize is None:
-                        raise ManagerError("File no longer exists on the remote.")
-                    if local.is_file() and local.stat().st_size == rsize:
-                        task.add_log("Local copy already present, skipping download")
-                    else:
-                        task.set_progress(total=rsize)
-                        remote.download(volume, filename, str(local), progress=lambda n: task.set_progress(bytes=n), instance=instance)
-                        task.add_log(f"Downloaded {fmt_bytes(rsize)}")
-                    meta_name = filename + archive.META_EXT
-                    try:
-                        if remote.exists(volume, meta_name, instance=instance):
-                            remote.download(volume, meta_name, str(vdir / meta_name), instance=instance)
-                    except Exception as e:  # noqa: BLE001
-                        task.add_log(f"Metadata not downloaded: {e}")
+                    local = self.m.fetch_backup(remote, volume, filename, self.m.settings.backup_dir / volume, instance=instance,
+                                                progress=lambda n: task.set_progress(bytes=n), log=task.add_log)
                     self.m.scan_backups()
                     if instance == own or (instance is None and remote.instance is None):
                         self.m._set_upload_status(str(local), remote_id, "synced")
                     if verify:
-                        task.set_progress(phase="verify", bytes=0, total=local.stat().st_size)
+                        task.set_progress(phase="verify", bytes=0, total=archive.progress_total(local))
                         v = archive.verify_backup(local, self.m.keyring, progress=lambda n: task.set_progress(bytes=n))
                         if not v["ok"]:
                             raise ManagerError(f"Verification failed: {v.get('error')}")
@@ -207,13 +190,16 @@ class Recovery:
                         ok_count += 1
                         results.append(res)
                         continue
-                    if not self.m.docker.volume_exists(target):
+                    fresh = not self.m.docker.volume_exists(target)
+                    if fresh and self.m._is_dump(str(local)):
+                        raise ManagerError("This is a database dump. Start the app so that its (empty) database is running, then restore the downloaded backup.")
+                    if fresh:
                         if not it["create_volume"]:
                             raise ManagerError(f"Volume '{target}' does not exist.")
                         task.add_log(f"Creating volume {target}")
                         self.m.docker.create_volume(target)
-                    task.set_progress(phase="restore", bytes=0, total=local.stat().st_size)
-                    self.m._do_restore(task, str(local), target, notify=False)
+                    task.set_progress(phase="restore", bytes=0, total=archive.progress_total(local))
+                    self.m._do_restore(task, str(local), target, notify=False, safety=not fresh, verified=verify)
                     res["status"] = "restored"
                     ok_count += 1
                 except Exception as e:  # noqa: BLE001

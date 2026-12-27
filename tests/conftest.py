@@ -17,14 +17,25 @@ def make_tar(files=None) -> bytes:
     return buf.getvalue()
 
 
+def container(name, *, volumes=(), project=None, service=None, depends_on=(), engine=None, status="running"):
+    return {"id": f"id-{name}", "short_id": name[:12], "name": name, "status": status, "image": f"{name}:1", "project": project,
+            "service": service or name, "engine": engine, "depends_on": list(depends_on), "volumes": list(volumes)}
+
+
 class FakeDocker:
-    """Stands in for DockerCtl without a Docker daemon."""
+    """Stands in for DockerCtl without a Docker daemon. ``tars`` holds the content of single volumes."""
 
     def __init__(self, volumes=("vol1", "vol2"), tar=None):
         self.vols = set(volumes)
         self.tar = tar or make_tar()
+        self.tars = {}
         self.restored = {}
         self.cleared = []
+        self.containers = []
+        self.calls = []          # ("stop" | "start" | "archive" | "restore", name), in order
+        self.fail_restore = 0    # so many restores fail half way through
+        self.fail_archive = {}   # volume -> number of failures left
+        self.fail_stop = set()
         self._helper_image = "fake:latest"
 
     def volume_names(self):
@@ -36,32 +47,80 @@ class FakeDocker:
     def create_volume(self, n):
         self.vols.add(n)
 
+    def create_test_volume(self):
+        self.vols.add("dockbare-test-1")
+        return "dockbare-test-1"
+
+    def remove_test_volume(self, n):
+        assert n.startswith("dockbare-test-")
+        self.vols.discard(n)
+        self.restored.pop(n, None)
+
+    def cleanup_test_volumes(self):
+        pass
+
+    def count_volume_files(self, v):
+        with tarfile.open(fileobj=io.BytesIO(self.restored[v])) as t:
+            return sum(not m.isdir() for m in t)
+
     def list_volumes(self):
-        return [{"name": v, "driver": "local", "created": None, "mountpoint": "", "labels": {}, "project": None,
-                 "compose_volume": None, "containers": []} for v in sorted(self.vols)]
+        users = self.container_map()
+        return [{"name": v, "driver": "local", "created": None, "mountpoint": "", "labels": {},
+                 "project": next((c["project"] for c in users.get(v, []) if c["project"]), None),
+                 "compose_volume": None, "containers": users.get(v, [])} for v in sorted(self.vols)]
 
     def container_map(self):
-        return {}
+        out = {}
+        for c in self.containers:
+            for v in c["volumes"]:
+                out.setdefault(v, []).append({**c, "destination": "/data"})
+        return out
 
     def containers_using(self, v):
-        return []
+        return self.container_map().get(v, [])
+
+    def project_containers(self, project):
+        return [c for c in self.containers if c["project"] == project]
+
+    def _set(self, cid, status):
+        for c in self.containers:
+            if c["id"] == cid:
+                self.calls.append(("stop" if status == "exited" else "start", c["name"]))
+                c["status"] = status
 
     def stop_container(self, cid, timeout=30):
+        if cid in self.fail_stop:
+            return False
+        self._set(cid, "exited")
         return True
 
     def start_container(self, cid):
+        self._set(cid, "running")
         return True
+
+    def volume_usage_bytes(self, volume):
+        return len(self.tars.get(volume, self.tar))
 
     def volume_archive_stream(self, volume, chunk_size=65536):
         if volume not in self.vols:
             raise RuntimeError("no such volume")
-        for i in range(0, len(self.tar), chunk_size):
-            yield self.tar[i:i + chunk_size]
+        if self.fail_archive.get(volume):
+            self.fail_archive[volume] -= 1
+            raise RuntimeError("disk read error")
+        self.calls.append(("archive", volume))
+        tar = self.tars.get(volume, self.tar)
+        for i in range(0, len(tar), chunk_size):
+            yield tar[i:i + chunk_size]
 
     def restore_archive(self, volume, stream, clear=True):
         if clear:
             self.cleared.append(volume)
-        self.restored[volume] = b"".join(stream)
+        self.calls.append(("restore", volume))
+        if self.fail_restore:
+            self.fail_restore -= 1
+            self.tars[volume] = b"half written"
+            raise RuntimeError("no space left on device")
+        self.restored[volume] = self.tars[volume] = b"".join(stream)
 
     def clear_volume(self, v):
         self.cleared.append(v)

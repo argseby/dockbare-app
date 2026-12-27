@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from apscheduler.triggers.cron import CronTrigger
 
+from .dockerctl import ANON_VOLUME
 from .db import rows_to_dicts
 from .manager import Manager, ManagerError, fmt_bytes
 
@@ -118,7 +119,7 @@ class Reports:
         remote_down = of("remote.unreachable")
 
         backups_now = self.m.list_backups()
-        total_now = sum(b["size"] for b in backups_now)
+        total_now = self.m.stored_bytes()
         first = db.one("SELECT total_bytes, backup_count FROM storage_samples WHERE ts <= ? ORDER BY ts DESC LIMIT 1", (start,)) \
             or db.one("SELECT total_bytes, backup_count FROM storage_samples WHERE ts >= ? ORDER BY ts ASC LIMIT 1", (start,))
         total_start = int(first["total_bytes"]) if first else total_now
@@ -127,7 +128,7 @@ class Reports:
         for b in backups_now:
             pv = per_volume.setdefault(b["volume"], {"volume": b["volume"], "backups_total": 0, "bytes_total": 0, "created": 0, "created_bytes": 0, "failed": 0, "deleted": 0, "last_backup": None})
             pv["backups_total"] += 1
-            pv["bytes_total"] += b["size"]
+            pv["bytes_total"] += b["stored"]
             if pv["last_backup"] is None or b["created_at"] > pv["last_backup"]:
                 pv["last_backup"] = b["created_at"]
         for e in completed:
@@ -135,6 +136,8 @@ class Reports:
             pv["created"] += 1
             pv["created_bytes"] += int(e["data"].get("size") or 0)
         for e in failed:
+            if not e["volume"]:
+                continue   # a whole stack; named in the list of problems
             per_volume.setdefault(e["volume"], {"volume": e["volume"], "backups_total": 0, "bytes_total": 0, "created": 0, "created_bytes": 0, "failed": 0, "deleted": 0, "last_backup": None})["failed"] += 1
         for e in deleted:
             if e.get("volume") in per_volume:
@@ -144,7 +147,15 @@ class Reports:
             docker_volumes = self.m.docker.volume_names()
         except Exception:  # noqa: BLE001
             docker_volumes = set()
-        unprotected = sorted(v for v in docker_volumes if v not in per_volume)
+        try:
+            coverage = [v["volume"] for v in self.m.coverage()["unprotected"]]
+        except Exception:  # noqa: BLE001
+            coverage = []
+        tests = of("restore_test.passed") + of("restore_test.failed")
+        without_backup = sorted(v for v in docker_volumes if v not in per_volume)
+        ignored = set(db.get_setting("coverage_ignored", []) or [])
+        without_backup = [v for v in without_backup if v not in ignored]
+        unprotected = [v for v in without_backup if not ANON_VOLUME.match(v)]
         stale = self.m.overdue_schedules(end)
         peers = self.m.peers.summary() if self.m.peers else []
 
@@ -159,22 +170,31 @@ class Reports:
             "storage_now": total_now, "storage_start": total_start, "storage_delta": total_now - total_start,
             "backup_count": len(backups_now), "disk": self.m.disk_usage(),
             "per_volume": sorted(per_volume.values(), key=lambda x: x["volume"].lower()),
-            "unprotected": unprotected, "stale": stale,
+            "unprotected": unprotected, "unprotected_anonymous": len(without_backup) - len(unprotected), "stale": stale,
+            "no_schedule": coverage, "restore_tests": self._restore_tests(tests),
             "remotes": [{"name": r["name"], "type": r["type"], "enabled": r["enabled"], "ok": (r["health"] or {}).get("ok")} for r in remotes],
             "peers": peers,
             "problems": [e for e in events if e["level"] == "error"][-25:],
             "encryption": {"configured": self.m.keyring.available, "encrypted_backups": sum(1 for b in backups_now if b["encrypted"])},
             "resources": self._resources(start, end),
         }
-        stats["has_problems"] = bool(stats["backups_failed"] or stats["uploads_failed"] or stats["verify_failed"] or stale or stats["remote_down"]
-                                     or any(r["enabled"] and r["ok"] is False for r in stats["remotes"])
-                                     or any(p["enabled"] and (p["alert_active"] or p["ok"] is False) for p in peers)
-                                     or bool(stats["resources"] and (stats["resources"]["alerts_fired"]
-                                             or any((d.get("days_to_full") or 1e9) < 7 for d in stats["resources"]["disks"]))))
+        stats["reasons"] = _problem_reasons(stats, remote_down, of("remote.reachable"))
+        stats["has_problems"] = bool(stats["reasons"])
         subject = f"{period.capitalize()} backup report — {stats['backups_created']} backups, {stats['backups_failed']} failed, {fmt_bytes(total_now)} stored"
         if stats["has_problems"]:
             subject = "⚠ " + subject
         return {"subject": subject, "text": _render_text(stats, self.m.hostname), "html": _render_html(stats, self.m.hostname), "stats": stats}
+
+    def _restore_tests(self, tests: list[dict]) -> dict | None:
+        rt = self.m.restore_tests
+        if not rt:
+            return None
+        s = rt.summary()
+        if not s["enabled"] and not s["last"]:
+            return None
+        return {"passed": sum(e["kind"] == "restore_test.passed" for e in tests), "failed": sum(e["kind"] == "restore_test.failed" for e in tests),
+                "failing": s["failing"], "never": s["never"], "volumes": s["volumes"], "proven": len(s["proven"]),
+                "last_proven": max(s["proven"].values(), default=None), "oldest_proven": min(s["proven"].values(), default=None)}
 
     def _resources(self, start: float, end: float) -> dict | None:
         mt = getattr(self.m, "metrics", None)
@@ -241,10 +261,62 @@ def _fmt_ts(ts: float | None) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _problem_reasons(s: dict, remote_down: list[dict], remote_up: list[dict]) -> list[str]:
+    """Everything that makes a report a problem report, so the warning always names its cause."""
+    out = []
+    if s["backups_failed"]:
+        out.append(f"{_count(s['backups_failed'], 'backup')} failed")
+    if s["uploads_failed"]:
+        out.append(f"{_count(s['uploads_failed'], 'upload')} failed")
+    if s["verify_failed"]:
+        out.append(f"{_count(s['verify_failed'], 'backup verification')} failed")
+    rt = s["restore_tests"]
+    if rt:
+        out += [f"Restore test failed: {f['volume']}: {f['error']}" for f in rt["failing"]]
+    if s["stale"]:
+        out.append("Overdue schedules: " + ", ".join(s["stale"]))
+    for e in remote_down:
+        back = next((u["ts"] for u in remote_up if u["remote_id"] == e["remote_id"] and u["ts"] >= e["ts"]), None)
+        out.append(f"{_fmt_ts(e['ts'])}: {e['message']}" + (f" (reachable again {_fmt_ts(back)})" if back else ""))
+    out += [f"Remote '{r['name']}' is down now" for r in s["remotes"] if r["enabled"] and r["ok"] is False]
+    out += [f"Peer '{p['name']}' is down or reports problems" for p in s["peers"] if p["enabled"] and (p["alert_active"] or p["ok"] is False)]
+    res = s["resources"]
+    if res:
+        if res["alerts_fired"]:
+            out.append(f"{_count(res['alerts_fired'], 'resource alert')} fired")
+        for d in res["disks"]:
+            days = d.get("days_to_full")
+            if days is not None and days < 7:
+                out.append(f"Disk {d['name']} full in ~{days:.0f} days")
+    return out
+
+
+def _restore_test_line(s: dict) -> str:
+    rt = s["restore_tests"]
+    if not rt:
+        return "off (turn them on under Schedules to prove that backups can be restored)"
+    out = f"{rt['passed']} passed, {rt['failed']} failed; {rt['proven']} of {rt['volumes']} volumes proven restorable"
+    if rt["last_proven"]:
+        out += f", last {_fmt_ts(rt['last_proven'])}"
+    return out
+
+
+def _unprotected_line(s: dict) -> str:
+    parts = list(s["unprotected"])
+    if s["unprotected_anonymous"]:
+        parts.append(_count(s["unprotected_anonymous"], "anonymous volume"))
+    return ", ".join(parts)
+
+
 def _render_text(s: dict, host: str) -> str:
     lines = [
         f"Dockbare {s['period']} report for {host}",
         f"Period: {_fmt_ts(s['start'])} → {_fmt_ts(s['end'])}",
+        *(["", "⚠ There were problems in this period:"] + [f"  - {r}" for r in s["reasons"]] if s["reasons"] else []),
         "",
         f"Backups created: {s['backups_created']} ({fmt_bytes(s['backups_created_bytes'])})",
         f"Backups failed:  {s['backups_failed']}",
@@ -253,6 +325,7 @@ def _render_text(s: dict, host: str) -> str:
         f"Restores:        {s['restores']}   Recoveries: {s['recoveries']}",
         f"Storage:         {fmt_bytes(s['storage_now'])} ({'+' if s['storage_delta'] >= 0 else '-'}{fmt_bytes(abs(s['storage_delta']))} in period), {s['backup_count']} files",
     ]
+    lines.append(f"Restore tests:   {_restore_test_line(s)}")
     if s["disk"]:
         lines.append(f"Disk free:       {fmt_bytes(s['disk'].get('free', 0))} of {fmt_bytes(s['disk'].get('total', 0))}")
     lines.append(f"Encryption:      {'on' if s['encryption']['configured'] else 'OFF'} ({s['encryption']['encrypted_backups']} encrypted files)")
@@ -262,8 +335,10 @@ def _render_text(s: dict, host: str) -> str:
         lines.append("Peers:           " + ", ".join(f"{p['name']} ({'DOWN' if p['alert_active'] or p['ok'] is False else 'ok' if p['ok'] else 'n/a'})" for p in s["peers"]))
     if s["stale"]:
         lines += ["", "⚠ Overdue schedules: " + ", ".join(s["stale"])]
-    if s["unprotected"]:
-        lines += ["", "Volumes without backups: " + ", ".join(s["unprotected"])]
+    if s["no_schedule"]:
+        lines += ["", "In use, but no backup schedule: " + ", ".join(s["no_schedule"])]
+    if s["unprotected"] or s["unprotected_anonymous"]:
+        lines += ["", "Volumes without backups: " + _unprotected_line(s)]
     if s["auth_failed"]:
         lines += ["", f"Security: {s['auth_failed']} failed login attempts / lockouts"]
     lines += ["", "Per volume:"]
@@ -281,6 +356,7 @@ def _render_text(s: dict, host: str) -> str:
 def _render_html(s: dict, host: str) -> str:
     h = html.escape
     bad = s["has_problems"]
+    reasons = "".join(f"<li>{h(r)}</li>" for r in s["reasons"])
     rows = "".join(
         f"<tr><td>{h(pv['volume'])}</td><td align=right>{pv['created']}</td><td align=right>{h(fmt_bytes(pv['created_bytes']))}</td>"
         f"<td align=right style='color:{'#b91c1c' if pv['failed'] else 'inherit'}'>{pv['failed']}</td><td align=right>{pv['backups_total']}</td>"
@@ -295,13 +371,15 @@ def _render_html(s: dict, host: str) -> str:
     return f"""<!doctype html><html><body style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#111827;max-width:760px;margin:0 auto;padding:20px">
 <h2 style="margin:0 0 4px">Dockbare {h(s['period'])} report</h2>
 <div style="color:#6b7280;font-size:13px">{h(host)} · {h(_fmt_ts(s['start']))} → {h(_fmt_ts(s['end']))}</div>
-{"<p style='background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px;border-radius:8px'>There were problems in this period. See below.</p>" if bad else "<p style='background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;padding:10px;border-radius:8px'>All good: no failures in this period.</p>"}
+{f"<div style='background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px;border-radius:8px'>There were problems in this period:<ul style='margin:6px 0 0;padding-left:20px'>{reasons}</ul></div>" if bad else "<p style='background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;padding:10px;border-radius:8px'>All good: no failures in this period.</p>"}
 <table cellspacing="8"><tr>{stat('Backups created', s['backups_created'])}{stat('Failed', s['backups_failed'], '#b91c1c' if s['backups_failed'] else None)}{stat('Uploads ok / failed', f"{s['uploads_ok']} / {s['uploads_failed']}")}{stat('Pruned', f"{s['deleted']} ({fmt_bytes(s['deleted_bytes'])})")}</tr>
 <tr>{stat('Storage used', fmt_bytes(s['storage_now']))}{stat('Change', delta)}{stat('Backup files', s['backup_count'])}{stat('Encrypted files', s['encryption']['encrypted_backups'])}</tr></table>
 <p style="font-size:13px"><b>Remotes:</b> {remotes}<br>{('<b>Peers:</b> ' + ', '.join(f"{h(p['name'])} <b style='color:{'#b91c1c' if p['alert_active'] or p['ok'] is False else '#15803d' if p['ok'] else '#6b7280'}'>{'down' if p['alert_active'] or p['ok'] is False else 'ok' if p['ok'] else 'n/a'}</b>" for p in s['peers']) + '<br>') if s.get('peers') else ''}<b>Encryption:</b> {'enabled' if s['encryption']['configured'] else '<span style=color:#b91c1c>disabled</span>'}
 {('<br><b>Disk free:</b> ' + h(fmt_bytes(s['disk'].get('free', 0))) + ' of ' + h(fmt_bytes(s['disk'].get('total', 0)))) if s['disk'] else ''}
 {('<br><b style=color:#b45309>Overdue schedules:</b> ' + h(', '.join(s['stale']))) if s['stale'] else ''}
-{('<br><b>Volumes without backups:</b> ' + h(', '.join(s['unprotected']))) if s['unprotected'] else ''}
+{('<br><b style=color:#b45309>In use, but no backup schedule:</b> ' + h(', '.join(s['no_schedule']))) if s['no_schedule'] else ''}
+<br><b>Restore tests:</b> {h(_restore_test_line(s))}
+{('<br><b>Volumes without backups:</b> ' + h(_unprotected_line(s))) if s['unprotected'] or s['unprotected_anonymous'] else ''}
 {('<br><b style=color:#b91c1c>Security:</b> ' + str(s['auth_failed']) + ' failed logins / lockouts') if s['auth_failed'] else ''}</p>
 <h3 style="font-size:15px;margin:18px 0 6px">Per volume</h3>
 <table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr style="background:#f3f4f6"><th align=left>Volume</th><th>New</th><th>New size</th><th>Failed</th><th>Total</th><th>Total size</th><th align=left>Last backup</th></tr></thead>

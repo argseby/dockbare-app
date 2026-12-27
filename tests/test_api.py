@@ -93,7 +93,8 @@ def test_backup_verify_restore_delete_flow(auth_client, app, fake_docker):
     # delete
     assert auth_client.delete("/api/backups", json={"path": path}).status_code == 200
     assert not os.path.exists(path) and not os.path.exists(path + ".meta.json")
-    assert auth_client.get("/api/backups").get_json() == []
+    left = auth_client.get("/api/backups").get_json()
+    assert [(b["volume"], b["source"]) for b in left] == [("vol2", "safety")]   # what vol2 held before the restore
 
 
 def test_plain_backup_when_encrypt_false(auth_client):
@@ -382,3 +383,44 @@ def test_totp_setup_cli_rejects_short_secret(capsys):
     assert "too short" in capsys.readouterr().err
     assert cmd_totp_setup(argparse.Namespace(secret=TOTP_SECRET.lower(), user="admin")) == 0
     assert f"DOCKBARE_TOTP_SECRET={TOTP_SECRET}" in capsys.readouterr().out
+
+
+def test_report_names_its_problems_and_counts_anonymous_volumes(app, fake_docker):
+    core = app.extensions["dockbare"]
+    fake_docker.vols |= {"a" * 64, "b" * 64}
+    rep = core.reports.build("weekly")
+    assert not rep["stats"]["has_problems"] and "There were problems" not in rep["text"] + rep["html"]
+    for body in (rep["text"], rep["html"]):
+        assert "vol1, vol2, 2 anonymous volumes" in body and "a" * 64 not in body
+
+    # an outage that is over by the time the report is built must still be explained
+    core.manager.event("warning", "remote.unreachable", "Remote 'NAS' became unreachable: timed out", remote_id="r1")
+    core.manager.event("info", "remote.reachable", "Remote 'Other' is reachable again", remote_id="r2")
+    rep = core.reports.build("weekly")
+    assert rep["stats"]["has_problems"] and "became unreachable: timed out" in rep["text"]
+    assert "NAS" in rep["html"] and "reachable again" not in rep["text"]
+    core.manager.event("info", "remote.reachable", "Remote 'NAS' is reachable again", remote_id="r1")
+    assert "timed out (reachable again " in core.reports.build("weekly")["text"]
+
+
+def test_helper_names_are_unique_within_a_millisecond(monkeypatch):
+    from types import SimpleNamespace
+
+    from dockbare import dockerctl
+
+    names = []
+
+    def create(*a, name, **k):
+        names.append(name)
+        return SimpleNamespace(remove=lambda force: None, start=lambda: None, wait=lambda timeout: {"StatusCode": 0},
+                               logs=lambda **k: b"", short_id="x")
+
+    monkeypatch.setattr(dockerctl.time, "time", lambda: 1798149571.797)
+    d = dockerctl.DockerCtl(helper_image="x")
+    d._helper_image = "x"
+    d._client = SimpleNamespace(containers=SimpleNamespace(create=create))
+    with d._helper("vol1", "ro"), d._helper("vol2", "ro"):
+        pass
+    d._run_helper("x", ["true"], "vol1", "ro")
+    d._run_helper("x", ["true"], "vol2", "ro")
+    assert len(set(names)) == 4 and all(n.startswith("dockbare-helper-") for n in names)

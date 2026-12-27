@@ -22,6 +22,7 @@ NOTIFY_EVENTS = {
     "backup_failure": {"label": "Backup failed", "default": True},
     "upload_failure": {"label": "Upload to remote failed", "default": True},
     "restore": {"label": "Restore started / finished", "default": True},
+    "restore_test": {"label": "Restore test failed", "default": True},
     "prune": {"label": "Backups pruned", "default": False},
     "sync": {"label": "Remote sync finished", "default": False},
     "recovery": {"label": "Recovery runs", "default": True},

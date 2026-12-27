@@ -1,6 +1,6 @@
 # Dockbare
 
-Dockbare backs up my Docker volumes, encrypts them, pushes them to a couple of FTP/SFTP servers
+Dockbare backs up my Docker volumes, encrypts them, pushes them to a couple of S3/SFTP/FTP servers
 and gets everything back when a box dies. I built it for my own servers; it's free for anyone to
 use, no account, no license key, no telemetry. Along the way it grew into a small companion for the
 whole Docker host: uptime, resource monitoring with alerts, logs and a few safe cleanup tools. It is a
@@ -12,16 +12,30 @@ PRs are welcome anyway: <https://github.com/argseby/dockbare-app>.
 ## What it does
 
 - **Backups** of any Docker volume as `tar.gz` (containers using the volume are stopped for a consistent
-  snapshot and started again), restore with one click, integrity check, upload of existing archives.
+  snapshot and started again), integrity check, upload of existing archives.
+- **Safe restore**: the backup is read completely before anything is touched, the current content is saved
+  first, and *Undo restore* puts it back. Safety copies stay on this server and expire (7 days by default).
+- **Stacks**: back up all volumes of a compose project (or any list of volumes) at the same moment. The stack
+  stops once and starts again in dependency order, and is restored as one set.
+- **Database dumps**: PostgreSQL and MySQL/MariaDB are dumped while they keep running, with the tools inside
+  the database's own container. SQLite files are copied through SQLite's backup API, also without downtime.
+- **Incremental backups** (optional per schedule): only changed data is stored and uploaded again. There is no
+  chain; every backup can be restored or deleted on its own.
+- **Restore tests**: on a schedule, Dockbare fetches backups from the remotes and reads them completely, or
+  unpacks them into a throwaway volume. Live volumes and containers are never involved.
+- **Unprotected data**: the dashboard lists volumes in use that have no schedule. Protect or ignore each one with a click.
 - **Encryption** with one system-wide key from `.env`. Archives are encrypted before they leave the host,
-  so the FTP server only ever sees ciphertext. Old plain backups still restore, and
+  so the remote only ever sees ciphertext. Old plain backups still restore, and
   `python -m dockbare decrypt` works without the app if you ever need it.
-- **Any number of remotes** (FTP, FTPS, SFTP), each schedule and manual backup picks its targets, upload
+- **Any number of remotes** (S3-compatible storage, SFTP, FTPS, FTP), each schedule and manual backup picks its targets, upload
   status per remote, a sync job that catches up after outages. Remotes can be configured in the UI or in `.env`.
+  S3 remotes can lock uploads against deletion for N days (the bucket needs Object Lock).
+- **Retries**: scheduled backups and uploads that fail are tried again (3 times by default, with growing waits);
+  you are only alerted when the last try fails.
 - **Several instances, one server**: every installation has an instance name and stores under
-  `<base>/<instance>/<volume>/`, so three Dockbare boxes can share the same FTP without stepping on each other.
-- **Schedules & retention**: "daily at 03:00 on weekdays" or "every 12 h", delete older than N days and/or
-  keep at most N, optionally also on the remotes. The newest backup is never deleted.
+  `<base>/<instance>/<volume>/`, so three Dockbare boxes can share the same remote without stepping on each other.
+- **Schedules & retention**: "daily at 03:00 on weekdays" or "every 12 h". Keep by age and count, or the last N plus
+  one per day, week, month and year. Remotes can follow the same rules or have their own. The newest backup is never deleted.
 - **Recovery mode**: fresh server, same `.env`, scan a remote → see every instance, volume and backup that
   is up there → pick → Dockbare downloads, verifies, creates missing volumes and restores.
 - **Peers**: instances watch each other. If a peer stops answering, you get an urgent notification;
@@ -57,7 +71,7 @@ PRs are welcome anyway: <https://github.com/argseby/dockbare-app>.
   - *Report*: an optional daily or weekly notification with what could be freed and which images have
     updates.
   - Start, stop and restart a container from its page under System (Dockbare won't stop itself).
-- **Config snapshot**: everything that isn't in `.env` (schedules, remotes, channels, peers, monitors,
+- **Config snapshot**: everything that isn't in `.env` (schedules, stacks, restore tests, remotes, channels, peers, monitors,
   report/uptime/metrics/utilities settings, alert rules) is encrypted with the backup key and pushed to every remote whenever it changes.
   Recovery imports it with one click.
 - **Reports** (daily / weekly / monthly) by email, ntfy or webhook: what was backed up, what failed,
@@ -114,8 +128,9 @@ Everything that matters for a reinstall lives in `.env`, so disaster recovery is
 | `DOCKBARE_SECRET_KEY` | Signs sessions, encrypts stored passwords. Generated into `/data` if missing, but set it. |
 | `DOCKBARE_ENCRYPTION_KEY` | The backup encryption key. |
 | `DOCKBARE_INSTANCE_NAME` | Name of this installation, used as folder on shared remotes and shown to peers. |
-| `DOCKBARE_REMOTE_1_HOST`, `_TYPE`, `_PORT`, `_USER`, `_PASSWORD`, `_PATH`, `_TLS`, `_PASSIVE`, `_NAT_FIX`, `_VERIFY_TLS`, `_PRIVATE_KEY[_FILE]`, `_KEY_PASSPHRASE`, `_HOST_KEY`, `_INSTANCE_DIR`, `_ENABLED` | Remotes 1–9. Shown as locked in the UI. |
+| `DOCKBARE_REMOTE_1_HOST`, `_TYPE`, `_PORT`, `_USER`, `_PASSWORD`, `_PATH`, `_TLS`, `_PASSIVE`, `_NAT_FIX`, `_VERIFY_TLS`, `_PRIVATE_KEY[_FILE]`, `_KEY_PASSPHRASE`, `_HOST_KEY`, `_INSTANCE_DIR`, `_ENABLED`; for S3 also `_BUCKET`, `_REGION`, `_PATH_STYLE`, `_LOCK_DAYS`, `_LOCK_MODE`, `_STORAGE_CLASS` | Remotes 1–9. Shown as locked in the UI. |
 | `DOCKBARE_SMTP_*`, `DOCKBARE_NTFY_*`, `DOCKBARE_WEBHOOK_*` | Notification channels (also configurable in the UI; `.env` wins). |
+| `DOCKBARE_MUFFIN_URL`, `DOCKBARE_MUFFIN_SECRET` | Optional: report services and planned maintenance to a Muffin client portal, see [Muffin](#muffin). |
 | `DOCKBARE_PEER_TOKEN` | Token other instances use to read this one's status. Generated if missing. |
 | `DOCKBARE_PEER_1_URL`, `_TOKEN`, `_NAME`, `_DISPLAY_NAME`, `_INTERVAL`, `_THRESHOLD`, `_ALERT_ON_PROBLEMS`, `_VERIFY_TLS`, `_ENABLED` | Peers 1–9 to watch. Shown as locked in the UI. `_DISPLAY_NAME` is the heading of that peer's group on the public status page. |
 | `DOCKBARE_BEHIND_PROXY`, `DOCKBARE_SECURE_COOKIES` | `true` behind a reverse proxy; cookie flag `auto`/`true`/`false`. |
@@ -126,7 +141,7 @@ Everything that matters for a reinstall lives in `.env`, so disaster recovery is
 | `TZ` | Time zone for schedules and reports. |
 
 See [.env.example](.env.example) for all of them with comments; only the admin password is required,
-everything else has a default or is optional. What is *not* in `.env` (schedules, retention, channels
+everything else has a default or is optional. What is *not* in `.env` (schedules, stacks, retention, channels
 set up in the UI, peers, monitors, alert rules, report/uptime/metrics/utilities settings) lives in `/data/dockbare.db`, with passwords
 encrypted by the secret key, and is what the configuration snapshot contains. Anything that comes from
 `.env` is left out of the snapshot on purpose, so the two never overlap: `.env` + snapshot = full setup.
@@ -138,8 +153,14 @@ streams a tar through Dockbare, which gzips, encrypts and hashes it on the fly a
 `/backups/<volume>/<UTC timestamp>.tar.gz[.enc]` plus a `.meta.json` sidecar (size, SHA-256,
 containers, compose project, instance, key fingerprint). Then the containers are started again, the
 file and sidecar go to the selected remotes and retention runs. Restore is the same pipeline backwards
-into a helper container with the volume mounted read-write. There is no host path mapping any more
+into a helper container with the volume mounted read-write, after the backup was checked and the current
+content was saved. There is no host path mapping any more
 (`BACKUP_HOST_DIR` is gone) and no `docker` CLI inside the image.
+
+An **incremental** backup is a small index (`<timestamp>.tar.idx[.enc]`) plus data files (`p-*.dkbp`) that several
+backups share. Keep them together if you copy a folder by hand; the UI downloads any of them as a normal `.tar.gz`.
+A **database dump** is a normal archive with SQL files cut into parts, so `cat db-01.sql.* | psql` works without Dockbare.
+Restoring one replaces the databases of the same name in the running container.
 
 ### Recovery on a new host
 
@@ -158,6 +179,22 @@ Mount the same `./backups` directory. On first start the old `backup_config.json
 ntfy topic) and the FTP sync state are imported and renamed to `*.migrated`. Existing archives keep
 working; the migrated FTP remote keeps the flat `<base>/<volume>` layout so nothing moves on the server.
 New: a `./data` volume and the `.env` with an admin password.
+
+### Muffin
+
+With `DOCKBARE_MUFFIN_URL` and `DOCKBARE_MUFFIN_SECRET` set, Dockbare tells a Muffin client portal once a
+minute how things are, so clients see the state of their project there. It sends:
+
+- every **service** and every external check that is in no service: up, partly down, down or unknown, the
+  availability of the last 30 days and when its volumes were last backed up. Single containers are not sent.
+  Put them into a service first, even if it is only one.
+- **maintenance windows** with "public" switched on, with the services they affect. Muffin announces them to
+  the clients of those services. A window without any containers or checks chosen affects **all** services.
+
+Each report is signed (`X-Dockbare-Signature: t=<unix time>,v1=<HMAC-SHA256 of "t.body">`). Dockbare only sends;
+Muffin never connects to it. A container that was stopped cleanly is reported as unknown, not as up. If reports
+fail for five minutes, there is a warning under Logs. The names of services are only shown to you in Muffin,
+not to clients. Titles and messages of maintenance windows are shown to clients as you write them.
 
 ### Uptime and the public status page
 
@@ -198,7 +235,7 @@ python -m dockbare check            # validate .env and Docker access
 python -m dockbare gen-secret       # print random DOCKBARE_SECRET_KEY / DOCKBARE_ENCRYPTION_KEY
 python -m dockbare hash-password    # print DOCKBARE_ADMIN_PASSWORD_HASH
 python -m dockbare totp-setup       # print a TOTP secret and otpauth:// URI
-python -m dockbare decrypt backup.tar.gz.enc   # decrypt without the app (asks for the key)
+python -m dockbare decrypt backup.tar.gz.enc   # decrypt without the app (asks for the key); also takes .tar.idx[.enc]
 ```
 
 Inside the container: `docker exec -it dockbare python -m dockbare check`.

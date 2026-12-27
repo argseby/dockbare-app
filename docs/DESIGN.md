@@ -1,7 +1,7 @@
 # Dockbare 3 — Design
 
 Dockbare backs up Docker volumes to local storage and mirrors them to one or more
-remote servers (FTP / FTPS / SFTP), optionally encrypted with a system-wide key.
+remote servers (S3-compatible storage / SFTP / FTPS / FTP), optionally encrypted with a system-wide key.
 It can recover a wiped host by reading the remote structure and restoring volumes
 by name.
 
@@ -10,7 +10,7 @@ by name.
 | # | Requirement | Design decision |
 |---|-------------|-----------------|
 | 1 | Own authentication, "bullet proof" | Admin login (user + password from `.env`, optional TOTP second factor), server-side sessions in SQLite with idle + absolute expiry, scrypt password hashing, per-IP login throttling with lockout, `HttpOnly`/`SameSite=Strict` cookies, CSRF defence through a required custom header, strict CSP with no third-party assets, security headers. |
-| 2 | Multiple upload targets | "Remotes": any number of FTP/FTPS/SFTP targets. Each schedule and each manual backup picks the remotes it uploads to. Each backup tracks upload status per remote. |
+| 2 | Multiple upload targets | "Remotes": any number of S3/SFTP/FTPS/FTP targets. Each schedule and each manual backup picks the remotes it uploads to. Each backup tracks upload status per remote. |
 | 3 | Recovery mode | Recovery page scans a remote, lists every volume/backup found there, compares with local Docker volumes and containers, and restores selected backups (download → verify → stop containers → clear → extract → restart). Missing volumes can be created. Only the volume name has to match. |
 | 4 | Security bugs | Volume names are validated against Docker (previously an unvalidated name reached `docker run -v name:/data` and `rm -rf`). Paths are canonicalised and confined to the backup dir. No `docker` CLI, no `BACKUP_HOST_DIR` host-path hack; the Docker Engine archive API streams the data through the app. No CDN assets. Secrets never leave the server; remote credentials are encrypted at rest. Production WSGI server instead of the Flask dev server. |
 | 5 | UI | New single-page UI (vanilla JS, no build step): sidebar navigation, light/dark theme, dashboard, volumes & backups, schedules, remotes, recovery, reports, activity, settings. |
@@ -29,9 +29,15 @@ dockbare/
   crypto.py      DKBE streaming file format (AES-256-GCM chunks, scrypt KDF)
   dockerctl.py   Docker Engine client: volumes, containers, archive streams
   archive.py     backup / restore / verify pipelines (tar → gzip → encrypt)
-  remotes/       Remote base class + FTP/FTPS + SFTP implementations
+  chunks.py      incremental backups: tar stream as deduplicated chunks in pack files
+  dumps.py       PostgreSQL / MySQL / MariaDB dumps, live copies of SQLite files
+  retention.py   which backups to keep (pure functions)
+  stacks.py      stack schedules, stack backups and restores as one set
+  restoretest.py scheduled restore tests
+  remotes/       Remote base class + FTP/FTPS, SFTP and S3 implementations
   tasks.py       background task registry with progress + per-task log
   notify.py      ntfy, SMTP email, webhook channels
+  muffin.py      signed report to a Muffin client portal, once a minute
   reports.py     periodic report generation + delivery
   metrics.py     resource metrics: collector, rollups, forecast, read API
   hostmetrics.py host metrics from /proc and /sys
@@ -67,6 +73,66 @@ dockbare/
 Decrypt → gunzip → stream into `PUT /containers/{id}/archive?path=/data` of a
 helper container with the target volume mounted read-write, after stopping the
 containers and clearing the volume. Ownership and modes are preserved.
+
+Before that, the whole backup is read once (decryption, checksums, tar structure) and the current
+content is saved as a backup with `source = "safety"`. Safety copies stay local: they are left out of
+sync, retention and counts, and expire after `safety_keep_days`. "Undo restore" restores the safety copy.
+Containers that Dockbare stopped are remembered in the database, so after a crash or power loss in the
+middle of a backup or restore they are started again, and a half-written volume gets its safety copy back.
+
+### Incremental backups (`chunks.py`)
+
+A backup is an index (`<timestamp>.tar.idx[.enc]`) listing the chunks of the tar stream; the chunks lie in
+pack files (`p-<random>.dkbp`, at most 64 MiB) next to it and on the remotes. Chunk boundaries follow the
+files in the tar: big files are cut into 1 MiB blocks counted from their own start, small files are grouped.
+A new backup refers to the chunks of the newest readable one instead of storing them again. Every index is
+complete on its own, so there is no chain, and a pack is deleted when the last index using it is gone.
+With encryption each blob is sealed with AES-256-GCM under a per-pack key (blob number as nonce, pack
+header as AAD), and every chunk is checked against its SHA-256 when read.
+
+### Database dumps (`dumps.py`)
+
+The engine is recognised by the variables the official images set. `pg_dump` / `mysqldump` / `mariadb-dump`
+run inside the database's own container, so versions match and passwords never leave it. The archive holds
+`dockbare-dump.json` and one SQL script per database in 32 MiB parts. Restoring feeds the scripts to the
+running database and replaces databases of the same name. SQLite mode copies the whole volume while the app
+runs, but takes each SQLite database through SQLite's online backup API; the result is an ordinary archive.
+
+### Stacks (`stacks.py`)
+
+A stack schedule follows a compose project (whatever named volumes it has when the backup runs) or a fixed
+list. The stack is stopped once in dependency order, each volume is archived under the same timestamp, and
+the stack starts again in reverse. Every volume still gets an ordinary backup file; `set` in the sidecar ties
+them together, and retention works on whole sets.
+
+### Retention (`retention.py`)
+
+`simple` deletes what is older than N days and/or beyond the newest N. `tiered` keeps the newest N plus the
+newest backup of each of the last days, weeks, months and years that have one. Remotes use the same policy or
+their own. The newest backup always stays.
+
+### Restore tests (`restoretest.py`)
+
+Each run takes the volumes whose last test is the longest ago, downloads their newest backup from a remote
+(from the local copy if it is on no remote) and reads it completely. With depth `restore` it is also unpacked
+into a throwaway volume and the files are counted. Live volumes and containers are never involved.
+
+### Retries
+
+A failed scheduled backup or upload is tried again (`retry_attempts`, default 3) after
+`retry_delay_minutes` (default 10), multiplied by the number of the try and capped at 6 hours. Only the last
+failure raises an alert.
+
+### S3 remotes (`remotes/s3.py`)
+
+Plain HTTPS with AWS Signature V4 and multipart uploads, without an extra SDK. With `lock_days` every object
+is written with an Object Lock retention date. Deleting such an object only hides it: the data stays in the
+bucket until the date has passed.
+
+### Helper containers
+
+Helpers carry the id of the Dockbare container that created them. Leftovers of a crash are removed at start-up
+and by housekeeping, but never a helper that is in use or that belongs to another running instance on the host.
 
 ### Encryption format (DKBE v1)
 

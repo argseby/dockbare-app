@@ -56,6 +56,39 @@ CREATE TABLE IF NOT EXISTS uploads (
     error TEXT,
     PRIMARY KEY (path, remote_id)
 );
+-- work to try again later: scheduled backups, stack backups and uploads that failed
+CREATE TABLE IF NOT EXISTS retries (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    due REAL NOT NULL,
+    error TEXT,
+    data TEXT,
+    PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS stacks (
+    name TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    config TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS restore_tests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    volume TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    backup_created_at REAL,
+    remote_id TEXT,
+    source TEXT NOT NULL,
+    depth TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    files INTEGER,
+    bytes INTEGER,
+    duration REAL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_restore_tests ON restore_tests(volume, ts);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,

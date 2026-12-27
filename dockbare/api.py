@@ -159,7 +159,8 @@ def create_backup():
     if remotes is not None and not isinstance(remotes, list):
         return err("remotes must be a list.")
     tasks = core().manager.start_backup(
-        vols, remotes=remotes, encrypt=data.get("encrypt"), stop_containers=data.get("stop_containers"))
+        vols, remotes=remotes, encrypt=data.get("encrypt"), stop_containers=data.get("stop_containers"),
+        incremental=data.get("incremental"), method=data.get("method"))
     return jsonify({"tasks": [t.to_dict() for t in tasks]})
 
 
@@ -168,7 +169,7 @@ def restore_backup():
     data = body()
     if not data.get("path") or not data.get("volume"):
         return err("path and volume are required.")
-    t = core().manager.start_restore(str(data["path"]), str(data["volume"]))
+    t = core().manager.start_restore(str(data["path"]), str(data["volume"]), safety=data.get("safety") is not False)
     return jsonify({"task": t.to_dict()})
 
 
@@ -203,6 +204,12 @@ def download_backup():
     c = core()
     p = c.manager.resolve_backup_path(request.args.get("path") or "")
     decrypt = request.args.get("decrypt") in ("1", "true")
+    if archive.is_incremental(p):   # the stored file is only an index: build the complete archive on the fly
+        archive.required_packs(p, c.keyring)
+        name = archive.tarball_name(p.name) + ("" if decrypt or not archive.is_encrypted_file(p) else ".enc")
+        c.manager.event("info", "backup.downloaded", f"Downloaded {p.name} as {name}", volume=p.parent.name, backup=p.name)
+        return Response(stream_with_context(archive.export_stream(p, c.keyring, decrypt=decrypt)), mimetype="application/octet-stream",
+                        headers={"Content-Disposition": f'attachment; filename="{p.parent.name}_{name}"'})
     if decrypt and archive.is_encrypted_file(p):
         if not c.keyring.available:
             return err("No encryption key configured.")
@@ -279,6 +286,109 @@ def toggle_schedule(volume):
     return jsonify(core().manager.toggle_schedule(volume, bool(body().get("enabled"))))
 
 
+@api.post("/retention/preview")
+def retention_preview():
+    data = body()
+    volume = str(data.get("volume") or "")
+    if not valid_volume_name(volume):
+        return err("volume is required.")
+    return jsonify(core().manager.preview_retention(volume, data.get("policy") if isinstance(data.get("policy"), dict) else {}))
+
+
+# -------------------------------------------------------------------- stacks
+@api.get("/stacks")
+def stacks():
+    s = core().stacks
+    return jsonify({"schedules": s.list_schedules(), "sets": s.sets(),
+                    "projects": [{"name": k, "volumes": sorted(v["volumes"]), "containers": sorted(c["name"] for c in core().docker.project_containers(k)), "engines": v["engines"]}
+                                 for k, v in sorted(s.projects().items())]})
+
+
+@api.post("/stacks")
+def add_stack():
+    data = body()
+    return jsonify(core().stacks.save(str(data.get("name") or ""), data, create=True))
+
+
+@api.put("/stacks/<name>")
+def update_stack(name):
+    if not core().stacks.get(name):
+        return err("Stack schedule not found.", 404)
+    return jsonify(core().stacks.save(name, body()))
+
+
+@api.delete("/stacks/<name>")
+def delete_stack(name):
+    core().stacks.delete(name)
+    return jsonify({"ok": True})
+
+
+@api.post("/stacks/<name>/toggle")
+def toggle_stack(name):
+    return jsonify(core().stacks.toggle(name, bool(body().get("enabled"))))
+
+
+@api.post("/stacks/<name>/run")
+def run_stack(name):
+    return jsonify({"task": core().stacks.run_now(name).to_dict()})
+
+
+@api.post("/stacks/restore")
+def restore_stack():
+    data = body()
+    vols = data.get("volumes")
+    if vols is not None and not (isinstance(vols, list) and all(isinstance(v, str) for v in vols)):
+        return err("volumes must be a list.")
+    t = core().stacks.start_restore(str(data.get("set") or ""), volumes=vols, safety=data.get("safety") is not False, create=bool(data.get("create")))
+    return jsonify({"task": t.to_dict()})
+
+
+@api.post("/stacks/undo")
+def undo_stack_restore():
+    data = body()
+    copies = data.get("copies")
+    if not isinstance(copies, dict) or not all(isinstance(v, str) for v in copies.values()):
+        return err("copies must map volumes to safety copies.")
+    return jsonify({"task": core().stacks.start_undo(str(data.get("stack") or ""), copies).to_dict()})
+
+
+@api.delete("/stacks/sets")
+def delete_stack_set():
+    data = body()
+    return jsonify(core().stacks.delete_set(str(data.get("set") or ""), delete_remote=bool(data.get("delete_remote"))))
+
+
+# ------------------------------------------------------ coverage, restore tests
+@api.get("/coverage")
+def coverage():
+    return jsonify(core().manager.coverage())
+
+
+@api.post("/coverage/ignore")
+def coverage_ignore():
+    data = body()
+    return jsonify(core().manager.ignore_coverage(str(data.get("volume") or ""), data.get("ignored") is not False))
+
+
+@api.get("/restore-tests")
+def restore_tests():
+    rt = core().restore_tests
+    return jsonify({"summary": rt.summary(), "results": rt.results()})
+
+
+@api.put("/restore-tests")
+def save_restore_tests():
+    core().restore_tests.save_settings(body())
+    return jsonify(core().restore_tests.summary())
+
+
+@api.post("/restore-tests/run")
+def run_restore_tests():
+    vols = body().get("volumes")
+    t = core().restore_tests.start([str(v) for v in vols] if isinstance(vols, list) and vols else None)
+    return jsonify({"task": t.to_dict()})
+
+
 @api.post("/schedules/<volume>/run")
 def run_schedule(volume):
     core().manager.run_schedule_now(volume)
@@ -312,7 +422,7 @@ def test_remote():
     data = body()
     rid = data.get("id")
     payload = data if data.get("config") else None
-    ok, msg = core().manager.test_remote(payload, rid)
+    ok, msg = core().manager.test_remote(payload, rid, write=True)
     if rid and ok:
         core().manager.check_remote_health(rid)
     return jsonify({"ok": ok, "message": msg})
