@@ -19,6 +19,7 @@ from .manager import Manager
 from .peers import Peers
 from .uptime import Uptime
 from .metrics import Metrics
+from .hosting import Hosting
 from .muffin import Muffin
 from .alerts import Alerts
 from .cleanup import Cleanup
@@ -108,6 +109,7 @@ class Core:
         self.utilities = Utilities(self.manager)
         self.manager.utilities = self.utilities
         self.muffin = Muffin(self.manager)
+        self.hosting = self.muffin.hosting = Hosting(self.manager, self.muffin)
         self.configsync = ConfigSync(self.manager)
         self.manager.configsync = self.configsync
         self.auth = Auth(settings, self.db, on_event=self.manager.event, notify=self.manager.notifier.notify, secretbox=self.secretbox)
@@ -139,8 +141,10 @@ class Core:
         self.metrics.start(background=not self.settings.testing)
         self.configsync.install_job()
         self.muffin.start(background=not self.settings.testing)
+        self.hosting.start(background=not self.settings.testing)
 
     def stop(self) -> None:
+        self.hosting.stop()
         self.muffin.stop()
         self.configsync.stop()
         self.metrics.stop()

@@ -38,6 +38,7 @@ dockbare/
   tasks.py       background task registry with progress + per-task log
   notify.py      ntfy, SMTP email, webhook channels
   muffin.py      signed report to a Muffin client portal, once a minute
+  hosting.py     websites from Muffin: fetches jobs, uses Portainer and Nginx Proxy Manager
   reports.py     periodic report generation + delivery
   metrics.py     resource metrics: collector, rollups, forecast, read API
   hostmetrics.py host metrics from /proc and /sys

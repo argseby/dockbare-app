@@ -90,6 +90,7 @@ class Settings:
     env_peers: list = field(default_factory=list)
     muffin_url: str | None = None
     muffin_secret: str | None = None
+    hosting: dict = field(default_factory=dict)
     testing: bool = False
     host_proc: str = "/proc"
     host_disks: list = field(default_factory=list)
@@ -226,6 +227,19 @@ def _peers_from_env() -> list[dict]:
                 d[k] = raw[k].strip().lower() in ("1", "true", "yes", "on")
         out.append(d)
     return out
+
+
+def _hosting_from_env() -> dict:
+    """Websites that Muffin puts on this server, see ``hosting.py``. Off without a test domain."""
+    endpoint = _env_int("PORTAINER_ENDPOINT", 0)
+    return {
+        "domain": _env("HOSTING_DOMAIN"), "network": _env("HOSTING_NETWORK"),
+        "git": [g.strip() for g in (_env("HOSTING_GIT") or "").split(",") if g.strip().startswith("https://")],
+        "git_user": _env("GIT_USER", "git"), "git_token": _env("GIT_TOKEN"),
+        "check_dns": _env_bool("HOSTING_CHECK_DNS", True), "verify_tls": _env_bool("HOSTING_VERIFY_TLS", True),
+        "portainer_url": _env("PORTAINER_URL"), "portainer_token": _env("PORTAINER_TOKEN"), "portainer_endpoint": endpoint or None,
+        "npm_url": _env("NPM_URL"), "npm_user": _env("NPM_USER"), "npm_password": _env("NPM_PASSWORD"),
+    }
 
 
 def _notify_from_env() -> dict:
@@ -377,6 +391,7 @@ def load_settings() -> Settings:
         env_peers=_peers_from_env(),
         muffin_url=_env("MUFFIN_URL"),
         muffin_secret=_env("MUFFIN_SECRET"),
+        hosting=_hosting_from_env(),
         testing=_env_bool("TESTING", False),
         # Host metrics: /proc is mostly host-wide even inside a container; mounting the host's /proc
         # at /host/proc adds the host network counters. Extra paths add filesystems to the disk view.

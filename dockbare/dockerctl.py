@@ -385,6 +385,32 @@ class DockerCtl:
             raise DockerError(f"Cannot read container stats: {e}") from e
         return parse_stats(s)
 
+    def project_containers(self, project: str | None) -> list[dict]:
+        """The containers of one Compose project, or of all of them."""
+        label = "com.docker.compose.project"
+        try:
+            cs = self.client.api.containers(all=True, filters={"label": f"{label}={project}" if project else label})
+        except DockerException as e:
+            raise DockerError(f"Cannot list containers: {e}") from e
+        return [{"id": c["Id"], "name": (c.get("Names") or ["/?"])[0].lstrip("/"), "state": c.get("State") or "",
+                 "project": (c.get("Labels") or {}).get(label), "service": (c.get("Labels") or {}).get("com.docker.compose.service")} for c in cs]
+
+    def connect_network(self, cid: str, network: str, alias: str) -> None:
+        """Make a container known in a network under another name. Does nothing if it is already."""
+        try:
+            now = ((self.client.api.inspect_container(cid).get("NetworkSettings") or {}).get("Networks") or {}).get(network)
+            if now is not None:
+                if alias in (now.get("Aliases") or []):
+                    return
+                # An alias cannot be added later. The connection is only gone for a moment.
+                self.client.api.disconnect_container_from_network(cid, network)
+                aliases = [a for a in now.get("Aliases") or [] if a] + [alias]
+            else:
+                aliases = [alias]
+            self.client.api.connect_container_to_network(cid, network, aliases=aliases)
+        except DockerException as e:
+            raise DockerError(f"Cannot connect the container with {network}: {_api_message(e)}") from e
+
     def container_logs(self, cid: str, *, tail: int | str = 500, since: float | None = None) -> list[tuple[float, str]]:
         """Log lines (stdout and stderr merged) as (unix timestamp, text), oldest first."""
         kw: dict = {"stdout": True, "stderr": True, "timestamps": True, "tail": tail}
@@ -831,6 +857,12 @@ class DockerCtl:
                 raise DockerError(f"Docker restore error: {e.explanation or e}") from e
             if not ok:
                 raise DockerError("Docker rejected the archive.")
+
+    def switch_release(self, volume: str, number: int) -> None:
+        """Show another folder of ``releases`` as ``current``. Keeps the one that was shown before."""
+        script = ('cd /data && old=$(readlink current || true) && ln -sfn "releases/$1" .next && mv -Tf .next current && cd releases && '
+                  'for d in *; do [ "$d" = "$1" ] || [ "releases/$d" = "$old" ] || rm -rf -- "./$d"; done')
+        self._run_helper(self.helper_image(), ["sh", "-c", script, "sh", str(int(number))], volume, "rw")
 
     def clear_volume(self, volume: str) -> None:
         if not valid_volume_name(volume):

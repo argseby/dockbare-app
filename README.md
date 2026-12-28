@@ -131,6 +131,7 @@ Everything that matters for a reinstall lives in `.env`, so disaster recovery is
 | `DOCKBARE_REMOTE_1_HOST`, `_TYPE`, `_PORT`, `_USER`, `_PASSWORD`, `_PATH`, `_TLS`, `_PASSIVE`, `_NAT_FIX`, `_VERIFY_TLS`, `_PRIVATE_KEY[_FILE]`, `_KEY_PASSPHRASE`, `_HOST_KEY`, `_INSTANCE_DIR`, `_ENABLED`; for S3 also `_BUCKET`, `_REGION`, `_PATH_STYLE`, `_LOCK_DAYS`, `_LOCK_MODE`, `_STORAGE_CLASS` | Remotes 1–9. Shown as locked in the UI. |
 | `DOCKBARE_SMTP_*`, `DOCKBARE_NTFY_*`, `DOCKBARE_WEBHOOK_*` | Notification channels (also configurable in the UI; `.env` wins). |
 | `DOCKBARE_MUFFIN_URL`, `DOCKBARE_MUFFIN_SECRET` | Optional: report services and planned maintenance to a Muffin client portal, see [Muffin](#muffin). |
+| `DOCKBARE_HOSTING_*`, `DOCKBARE_PORTAINER_*`, `DOCKBARE_NPM_*`, `DOCKBARE_GIT_*` | Optional: let Muffin put websites on this server, see [Websites from Muffin](#websites-from-muffin). |
 | `DOCKBARE_PEER_TOKEN` | Token other instances use to read this one's status. Generated if missing. |
 | `DOCKBARE_PEER_1_URL`, `_TOKEN`, `_NAME`, `_DISPLAY_NAME`, `_INTERVAL`, `_THRESHOLD`, `_ALERT_ON_PROBLEMS`, `_VERIFY_TLS`, `_ENABLED` | Peers 1–9 to watch. Shown as locked in the UI. `_DISPLAY_NAME` is the heading of that peer's group on the public status page. |
 | `DOCKBARE_BEHIND_PROXY`, `DOCKBARE_SECURE_COOKIES` | `true` behind a reverse proxy; cookie flag `auto`/`true`/`false`. |
@@ -195,6 +196,38 @@ Each report is signed (`X-Dockbare-Signature: t=<unix time>,v1=<HMAC-SHA256 of "
 Muffin never connects to it. A container that was stopped cleanly is reported as unknown, not as up. If reports
 fail for five minutes, there is a warning under Logs. The names of services are only shown to you in Muffin,
 not to clients. Titles and messages of maintenance windows are shown to clients as you write them.
+
+#### Websites from Muffin
+
+Muffin can put the websites of clients on this server. That is off until all of these are set (`.env.example`
+explains each one):
+
+| Setting | |
+|---|---|
+| `DOCKBARE_HOSTING_DOMAIN` | Test addresses are `<name>.<this>`. A DNS entry `*.<this>` has to lead to this server. |
+| `DOCKBARE_HOSTING_NETWORK` | The Docker network Nginx Proxy Manager is in. |
+| `DOCKBARE_PORTAINER_URL`, `DOCKBARE_PORTAINER_TOKEN` | Portainer runs the containers. `DOCKBARE_PORTAINER_ENDPOINT` only with several local environments. |
+| `DOCKBARE_NPM_URL`, `DOCKBARE_NPM_USER`, `DOCKBARE_NPM_PASSWORD` | Nginx Proxy Manager has the addresses and gets the certificates. An account of its own without a second factor, which only sees its own hosts, is best. |
+| `DOCKBARE_HOSTING_GIT` | Optional: the beginnings of the repository addresses that are allowed. `DOCKBARE_GIT_USER` and `DOCKBARE_GIT_TOKEN` for private ones. |
+
+Dockbare asks Muffin for jobs every 20 seconds (every 4 while someone works on a website) and does one after the
+other. Nothing is opened up for this, and the logins above never leave the server. The answer has to be signed
+with `DOCKBARE_MUFFIN_SECRET`, and only these jobs exist: publish, set the domain, start, stop, restart, read the
+last 300 log lines, remove. There is no way to send a command. **Whoever has the secret or a studio login in
+Muffin can use them, so treat both like access to this server.**
+
+- **Files** come as a ZIP from Muffin and go into the volume `muffin_<name>`. The stack `muffin-<name>` serves them
+  with Caddy, read-only and without any rights. A new release is switched over in one step, without a new container.
+- **A repository** is deployed by Portainer with its own Compose file. The service that answers is connected with the
+  proxy network, so the file does not have to name it, and `ports:` is not needed. Environment variables are entered
+  in Portainer and stay. Compose files can do anything on the server, so allow only your own account.
+- **A domain** is only set up when it already leads to this server, because Let's Encrypt allows few failures. Behind
+  Cloudflare or similar, set `DOCKBARE_HOSTING_CHECK_DNS=false`. An external check for it is added under Uptime.
+- **Removing** deletes the stack, its addresses and certificates and the volume with the files. Volumes of a stack from
+  a repository stay.
+
+Only stacks called `muffin-…` and proxy hosts that lead to them are ever changed. Everything is written under Logs.
+Tested with Portainer 2.45 and Nginx Proxy Manager 2.17.
 
 ### Uptime and the public status page
 

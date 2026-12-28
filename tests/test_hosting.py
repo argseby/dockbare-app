@@ -1,0 +1,317 @@
+"""Websites from Muffin: which jobs are taken, what is refused, and what Portainer and the proxy are told."""
+import hashlib
+import hmac
+import io
+import json
+import tarfile
+import time
+import zipfile
+
+import pytest
+
+from dockbare import hosting as mod
+from dockbare.config import load_settings
+from dockbare.hosting import Hosting, HostingError, zip_to_tar
+from tests.test_muffin import Answer, muffin  # noqa: F401  (fixture)
+from tests.test_peers_remotes import uptime_app  # noqa: F401  (fixture)
+
+SETTINGS = {"domain": "test.lab", "network": "proxy", "git": ["https://git.example/studio"], "git_user": "git", "git_token": None, "check_dns": True,
+            "portainer_url": "http://portainer", "portainer_token": "t", "npm_url": "http://npm", "npm_user": "u@x.example", "npm_password": "p"}
+
+
+def zipped(files, **kinds):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, content in files.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = kinds.get(name.replace(".", "_"), 0o100644) << 16
+            z.writestr(info, content)
+    return out.getvalue()
+
+
+def names(data):
+    out = io.BytesIO()
+    zip_to_tar(data, "releases/1", out)
+    out.seek(0)
+    with tarfile.open(fileobj=out) as t:
+        return t.getnames()
+
+
+def test_files_of_a_zip():
+    assert names(zipped({"index.html": "x", "a/b.css": "y", ".DS_Store": "", "__MACOSX/index.html": "", ".well-known/x": "1"})) == \
+        ["releases/1/.well-known/x", "releases/1/a/b.css", "releases/1/index.html"]
+    assert names(zipped({"site/index.html": "x", "site/a.js": "y", "__MACOSX/site/x": ""})) == ["releases/1/a.js", "releases/1/index.html"]
+
+
+@pytest.mark.parametrize("data", [
+    b"no zip", zipped({"a.html": "x"}), zipped({"index.html": "x", "../up.html": "y"}), zipped({"index.html": "x", "/etc/passwd": "y"}),
+    zipped({"index.html": "x", "a\\..\\..\\b": "y"}), zipped({"index.html": "x", "link": "/etc/passwd"}, link=0o120777)])
+def test_what_is_no_website(data):
+    with pytest.raises(HostingError) as e:
+        names(data)
+    assert e.value.code == "files"
+
+
+def test_a_zip_that_grows_is_refused(monkeypatch):
+    monkeypatch.setattr(mod, "MAX_UNPACKED", 1000)
+    with pytest.raises(HostingError, match="unpacked"):
+        names(zipped({"index.html": "x" * 600, "a.html": "x" * 600}))
+    monkeypatch.setattr(mod, "MAX_FILES", 1)
+    with pytest.raises(HostingError, match="files"):
+        names(zipped({"index.html": "x", "a.html": "x"}))
+
+
+class Reply:
+    def __init__(self, status, data=None):
+        self.status_code, self.data = status, data
+        self.content = json.dumps(data).encode() if data is not None else b""
+
+    def json(self):
+        return json.loads(self.content)
+
+
+class Services:
+    """Portainer and the proxy manager, as far as they are used here."""
+
+    def __init__(self):
+        self.stacks, self.hosts, self.certs, self.calls, self.files, self.old = [], [], [], [], {}, False
+        self.fail = {}
+        self.slow = 0  # so many questions until a stack is up
+        self.n = 0
+
+    def request(self, method, url, json=None, params=None, headers=None, **k):
+        path = url.split("/api", 1)[1]
+        self.calls.append((method, path, json))
+        for start, reply in self.fail.items():
+            if f"{method} {path}".startswith(start):
+                return reply
+        self.n += 1
+        if url.startswith("http://portainer"):
+            assert headers == {"X-API-Key": "t"}
+            return self.portainer(method, path, json, params)
+        if path == "/tokens":
+            return Reply(200, {"token": "jwt"}) if json == {"identity": "u@x.example", "secret": "p"} else Reply(401, {})
+        assert headers == {"Authorization": "Bearer jwt"}
+        return self.npm(method, path, json)
+
+    def portainer(self, method, path, body, params):
+        if path == "/endpoints":
+            return Reply(200, [{"Id": 3, "Type": 1}, {"Id": 4, "Type": 2}])
+        if path == "/stacks":
+            return Reply(200, self.stacks)
+        assert method == "GET" or params == {"endpointId": 3}
+        if "/create/" in path:
+            s = {"Id": self.n, "Name": body["name"], "EndpointId": 3, "Status": 1, "Env": [], "EntryPoint": body.get("composeFile"),
+                 "GitConfig": {"URL": body.get("repositoryURL")}}
+            self.stacks.append(s)
+            self.files[s["Id"]] = body.get("stackFileContent")
+            return Reply(200, s)
+        s = next(x for x in self.stacks if x["Id"] == int(path.split("/")[2]))
+        if method == "GET" and not path.endswith("/file"):
+            self.slow -= 1
+            return Reply(200, {**s, "Status": 3 if self.slow > 0 else 1})
+        if path.endswith("/file"):
+            return Reply(200, {"StackFileContent": self.files[s["Id"]]})
+        if path.endswith(("/start", "/stop")):
+            s["Status"] = 1 if path.endswith("/start") else 2
+        elif method == "DELETE":
+            self.stacks.remove(s)
+            return Reply(204)
+        elif "stackFileContent" in body:
+            self.files[s["Id"]] = body["stackFileContent"]
+        return Reply(200, {**s, "Status": 3} if self.slow else s)
+
+    def npm(self, method, path, body):
+        kind, _, rest = path.removeprefix("/nginx/").partition("/")
+        items = self.certs if kind == "certificates" else self.hosts
+        if method == "GET":
+            return Reply(200, items)
+        if method == "POST" and not rest:
+            if kind == "certificates" and self.old and "letsencrypt_agree" not in body["meta"]:
+                return Reply(400, {"error": {"message": "data/meta must have required property 'letsencrypt_agree'"}})
+            items.append({**body, "id": self.n, "enabled": True})
+            return Reply(201, items[-1])
+        x = next(i for i in items if i["id"] == int(rest.split("/")[0]))
+        if method == "DELETE":
+            items.remove(x)
+        elif method == "PUT":
+            x.update(body)
+        return Reply(200, True)
+
+    def made(self, *kinds):
+        return [f"{m} {p}" for m, p, _ in self.calls if m in kinds and p != "/tokens"]
+
+
+@pytest.fixture
+def site(muffin, monkeypatch):  # noqa: F811
+    core, c, d, _ = muffin
+    core.muffin.url, core.muffin.secret = "https://muffin.example/dockbare", "s3cret"
+    core.manager.settings.hosting = dict(SETTINGS)
+    h = core.muffin.hosting = Hosting(core.manager, core.muffin)
+    s = Services()
+    monkeypatch.setattr(mod.requests, "request", s.request)
+    monkeypatch.setattr(mod, "_addresses", lambda n: {"5.5.5.5"} if n.endswith(".lab") else set() if n == "none.example" else {"6.6.6.6"})
+    monkeypatch.setattr(h, "_download", lambda url: zipped({"index.html": url}))
+    docker = core.manager.docker
+    monkeypatch.setattr(docker, "project_containers", lambda p: [
+        {"id": f"c-{x['Name']}", "name": x["Name"], "state": "running", "project": x["Name"], "service": "web"}
+        for x in s.stacks if x["Status"] == 1 and p in (None, x["Name"])], raising=False)
+    s.connected, s.shown = [], []
+    monkeypatch.setattr(docker, "connect_network", lambda *a: s.connected.append(a), raising=False)
+    monkeypatch.setattr(docker, "remove_volume", docker.vols.discard, raising=False)
+    monkeypatch.setattr(h.portainer, "pause", 0)
+    monkeypatch.setattr(docker, "switch_release", lambda *a: s.shown.append(a), raising=False)
+    monkeypatch.setattr(docker, "restore_archive", lambda v, t, clear=True: s.shown.append((v, b"".join(t))), raising=False)
+
+    def job(action, **a):
+        return h.do({"id": 1, "action": action, "args": {"slug": "anna", "source": "files", "service": "web", "port": 80, **a}})
+    return core, h, s, job
+
+
+def test_publishing_files(site):
+    core, h, s, job = site
+    assert job("publish", number=2, url="https://muffin.example/x") == {"ok": True, "address": "https://anna.test.lab", "id": 1}
+    assert core.manager.docker.volume_exists("muffin_anna") and s.shown[-1] == ("muffin_anna", 2)
+    compose = s.files[s.stacks[0]["Id"]]
+    assert s.stacks[0]["Name"] == "muffin-anna" and 'name: "muffin_anna"' in compose and 'aliases: ["muffin-anna"]' in compose
+    assert s.connected == [("c-muffin-anna", "proxy", "muffin-anna")]
+    host = s.hosts[0]
+    assert (host["domain_names"], host["forward_host"], host["forward_port"], host["ssl_forced"]) == (["anna.test.lab"], "muffin-anna", 80, True)
+    assert host["certificate_id"] == s.certs[0]["id"] and s.certs[0]["meta"] == {}
+    # the next release changes nothing but the files
+    s.calls.clear()
+    assert job("publish", number=3, url="https://muffin.example/y")["ok"] and s.shown[-1] == ("muffin_anna", 3)
+    assert s.made("POST", "PUT", "DELETE") == []
+    assert h.states() == {"anna": "running"}
+
+
+def test_older_proxy_managers_want_an_address_for_certificates(site):
+    core, h, s, job = site
+    s.old = True
+    assert job("publish", number=1, url="x")["ok"]
+    assert s.certs[0]["meta"] == {"letsencrypt_email": "u@x.example", "letsencrypt_agree": True, "dns_challenge": False}
+
+
+def test_publishing_from_a_repository(site):
+    core, h, s, job = site
+    git = {"source": "git", "repo": "https://git.example/studio/shop", "ref": "refs/heads/main", "compose_file": "docker-compose.yml", "port": 3000}
+    assert job("publish", **git)["ok"]
+    body = next(b for m, p, b in s.calls if p.endswith("/repository"))
+    assert body == {"name": "muffin-anna", "repositoryURL": git["repo"], "repositoryReferenceName": "refs/heads/main", "composeFile": "docker-compose.yml",
+                    "repositoryAuthentication": False}
+    assert s.hosts[0]["forward_port"] == 3000 and s.shown == []
+    s.stacks[0]["Env"] = [{"name": "KEY", "value": "1"}]
+    s.calls.clear()
+    assert job("publish", **{**git, "ref": "refs/tags/v1"})["ok"]
+    [(m, p, body)] = [c for c in s.calls if "/git/" in c[1]]
+    assert body["repositoryReferenceName"] == "refs/tags/v1" and body["env"] == [{"name": "KEY", "value": "1"}]
+    # the new containers come after the answer
+    s.slow = 3
+    assert job("publish", **git)["ok"] and s.slow == 0
+    s.fail["PUT /stacks"] = Reply(200, {"Id": 1, "Status": 4, "DeploymentStatus": [{"Status": 3}, {"Status": 4, "Message": "build failed"}]})
+    assert job("publish", **git)["detail"] == "Portainer: build failed"
+    s.fail.clear()
+    for bad in ({"repo": "https://git.example/studio-evil/x"}, {"repo": "https://git.example/studio/../evil"}, {"repo": "https://u:p@git.example/studio/x"}, {"repo": None}):
+        assert job("publish", **{**git, **bad})["error"] == "git_not_allowed"
+    for bad in ({"ref": "main"}, {"ref": "refs/heads/../x"}, {"compose_file": "../x"}, {"compose_file": "/etc/x"}):
+        assert job("publish", **{**git, **bad})["error"] == "unknown"
+    assert job("publish", **{**git, "service": "api"})["error"] == "service"
+
+
+def test_the_real_address(site):
+    core, h, s, job = site
+    job("publish", number=1, url="x")
+    assert job("domain", domains=["anna.example"]) == {"ok": False, "error": "dns", "detail": "anna.example: 6.6.6.6 → 5.5.5.5", "id": 1}
+    assert job("domain", domains=["none.example"])["detail"] == "none.example: - → 5.5.5.5"
+    done = job("domain", domains=["anna.lab", "www.anna.lab"])
+    key = done["service"]
+    assert done["ok"] and [x["url"] for x in core.uptime.checks()] == ["https://anna.lab/"] and key == f"check:{core.uptime.checks()[0]['id']}"
+    assert len(s.hosts) == 2 and len(s.certs) == 2
+    # another address: the old certificate goes, the check stays the same one
+    assert job("domain", domains=["neu.lab"])["service"] == key
+    assert [x["domain_names"] for x in s.hosts] == [["anna.test.lab"], ["neu.lab"]] == [x["domain_names"] for x in s.certs]
+    assert job("domain", domains=["x.test.lab"])["error"] == "taken"
+    s.hosts.append({"id": 99, "domain_names": ["shop.lab"], "forward_host": "shop"})
+    assert job("domain", domains=["shop.lab"])["error"] == "taken"
+    # a certificate that is refused leaves everything as it is
+    s.fail["POST /nginx/certificates"] = Reply(500, {"error": {"message": "too many failures"}})
+    r = job("domain", domains=["andere.lab"])
+    assert r["error"] == "certificate" and "too many failures" in r["detail"] and s.hosts[1]["domain_names"] == ["neu.lab"]
+    s.fail.clear()
+    assert job("domain", domains=[])["ok"] and core.uptime.checks() == [] and len(s.certs) == 1
+
+
+def test_switching_and_removing(site):
+    core, h, s, job = site
+    job("publish", number=1, url="x")
+    job("domain", domains=["anna.lab"])
+    s.stacks.append({"Id": 77, "Name": "shop", "EndpointId": 3, "Status": 1})
+    assert job("stop")["ok"] and h.states() == {"anna": "stopped"} and not core.uptime.checks()[0]["enabled"]
+    assert job("restart")["error"] == "docker"
+    assert job("start")["ok"] and h.states() == {"anna": "running"} and core.uptime.checks()[0]["enabled"]
+    s.hosts.append({"id": 99, "domain_names": ["shop.lab"], "forward_host": "shop"})
+    assert job("remove") == {"ok": True, "id": 1}
+    assert [x["Name"] for x in s.stacks] == ["shop"] and [x["domain_names"] for x in s.hosts] == [["shop.lab"]] and s.certs == []
+    assert not core.manager.docker.volume_exists("muffin_anna")
+    assert job("remove")["ok"], "again does no harm"
+    assert job("start")["error"] == "portainer"
+    s.fail["GET /stacks"] = Reply(500, {"message": "x"})
+    assert h.states() is None
+
+
+def test_only_known_jobs(site):
+    core, h, s, job = site
+    assert job("exec", command="rm")["error"] == "unknown"
+    for bad in ("../x", "a_b", "A", "", None, "a" * 41):
+        assert job("remove", slug=bad)["error"] == "unknown"
+    for bad in ("80", 0, True, None):
+        assert job("publish", number=1, url="x", port=bad)["error"] == "unknown"
+    assert job("domain", domains=["anna.lab; x"])["error"] == "unknown" and job("domain", domains="anna.lab")["error"] == "unknown"
+
+
+def test_files_only_from_muffin(site, monkeypatch):
+    core, h, s, job = site
+    monkeypatch.undo()
+    for bad in ("https://evil.example/x", "http://muffin.example/x", "file:///etc/passwd", None):
+        with pytest.raises(HostingError, match="not where Muffin is"):
+            h._download(bad)
+
+
+def test_asking_for_jobs(site, monkeypatch):
+    core, h, s, job = site
+    sent, secret = [], [b"s3cret"]
+
+    def post(url, data=None, **k):
+        sent.append(json.loads(data))
+        a = Answer(200)
+        a.content, t = json.dumps({"jobs": [{"id": 5, "action": "logs", "args": {"slug": "anna"}}]}).encode(), str(int(time.time()))
+        a.json = lambda: json.loads(a.content)
+        a.headers = {"X-Muffin-Signature": f"t={t},v1={hmac.new(secret[0], t.encode() + b'.' + a.content, hashlib.sha256).hexdigest()}"}
+        return a
+    monkeypatch.setattr("dockbare.muffin.requests.post", post)
+    secret[0] = b"other"
+    assert h.poll() is False and h._jobs.empty()
+    secret[0] = b"s3cret"
+    assert h.poll() and h.poll() and h._jobs.qsize() == 1, "taken once"
+    assert sent[-1]["running"] == [5]
+    h.do(h._jobs.get())
+    monkeypatch.setattr(h, "_signed", lambda *a: False)
+    assert h.poll() is False and [r["id"] for r in sent[-1]["results"]] == [5]
+    monkeypatch.undo()
+    assert [r["id"] for r in h._results] == [5], "sent again until Muffin has it"
+
+
+def test_off_without_all_settings(muffin):  # noqa: F811
+    core, *_ = muffin
+    core.muffin.url, core.muffin.secret = "https://muffin.example/dockbare", "s3cret"
+    assert not core.hosting.enabled and core.muffin.report()["hosting"] is None
+    core.manager.settings.hosting = {**SETTINGS, "npm_password": None}
+    h = Hosting(core.manager, core.muffin)
+    assert not h.enabled and h.missing == ["NPM_PASSWORD"]
+
+
+def test_settings_from_the_environment(monkeypatch, tmp_path):
+    for k, v in {"DATA_DIR": tmp_path, "BACKUP_DIR": tmp_path, "HOSTING_DOMAIN": "test.lab", "HOSTING_GIT": "https://a.example/x, http://b.example", "PORTAINER_ENDPOINT": "2"}.items():
+        monkeypatch.setenv(f"DOCKBARE_{k}", str(v))
+    h = load_settings().hosting
+    assert (h["domain"], h["git"], h["portainer_endpoint"], h["check_dns"], h["git_token"]) == ("test.lab", ["https://a.example/x"], 2, True, None)

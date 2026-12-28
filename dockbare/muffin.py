@@ -34,6 +34,7 @@ class Muffin:
         self.secret = manager.settings.muffin_secret or ""
         self._stop = threading.Event()
         self._failures = 0
+        self.hosting = None  # set by the app, once there is one
 
     @property
     def enabled(self) -> bool:
@@ -89,7 +90,8 @@ class Muffin:
                     covered[a["id"]].append(key)
         return {"v": 1, "instance": self._instance_id(), "name": self.m.instance_name(), "sent_at": now, "services": items,
                 "maintenance": [{**{k: a[k] for k in ("id", "title", "message", "status", "starts_at", "ends_at")}, "services": covered[a["id"]]}
-                                for a in windows if covered[a["id"]]]}
+                                for a in windows if covered[a["id"]]],
+                "hosting": self.hosting.report() if self.hosting else None}
 
     def _state(self, members: list[str], any_down: bool, checks: dict[str, dict]) -> dict:
         up = self.m.uptime
@@ -147,15 +149,18 @@ class Muffin:
         return min((last_backup[m] for m in members if m in last_backup), default=None)
 
     # --------------------------------------------------------------- send
+    def post(self, message: dict) -> requests.Response:
+        body = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        stamp = str(int(time.time()))
+        signature = hmac.new(self.secret.encode("utf-8"), stamp.encode("ascii") + b"." + body, hashlib.sha256).hexdigest()
+        return requests.post(self.url, data=body, timeout=20, allow_redirects=False,
+                             headers={"Content-Type": "application/json", "X-Dockbare-Signature": f"t={stamp},v1={signature}"})
+
     def send(self) -> bool:
         if not self.enabled:
             return False
-        body = json.dumps(self.report(), separators=(",", ":")).encode("utf-8")
-        stamp = str(int(time.time()))
-        signature = hmac.new(self.secret.encode("utf-8"), stamp.encode("ascii") + b"." + body, hashlib.sha256).hexdigest()
         try:
-            r = requests.post(self.url, data=body, timeout=20, allow_redirects=False,
-                              headers={"Content-Type": "application/json", "X-Dockbare-Signature": f"t={stamp},v1={signature}"})
+            r = self.post(self.report())
             error = None if r.status_code == 200 else f"HTTP {r.status_code}"
         except requests.RequestException as e:
             error = e.__class__.__name__
