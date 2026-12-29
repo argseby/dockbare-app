@@ -40,6 +40,8 @@ MAX_ZIP = 50 * 1024 * 1024
 MAX_FILES = 3000
 MAX_UNPACKED = 250 * 1024 * 1024
 LOG_LINES = 300
+STEADY = 5          # seconds a container has to stay up before it counts as started
+MAX_RESTARTS = 5
 
 SLUG = re.compile(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
 DOMAIN = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
@@ -81,6 +83,9 @@ CADDYFILE = """{
 """
 
 # The files are in a volume, so a new release needs no new container.
+# Without "no-new-privileges": where Docker itself is confined (snap, LXC), AppArmor then refuses to
+# start the program at all (exit code 255). It would add nothing, because the container has no other
+# capability than the one for port 80 and cannot gain any.
 COMPOSE = """# Written by Dockbare for a website from Muffin. Changes here are overwritten.
 services:
   web:
@@ -90,7 +95,6 @@ services:
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
-    security_opt: ["no-new-privileges:true"]
     mem_limit: 128m
     tmpfs: [/data, /config, /tmp]
     volumes:
@@ -109,6 +113,22 @@ networks:
     external: true
     name: "%(network)s"
 """
+
+
+def _why(e: requests.RequestException, url: str) -> str:
+    """What is wrong with a connection, so that it can be put right without the log."""
+    where, text = urlsplit(url).netloc or url, str(e)
+    if isinstance(e, requests.exceptions.SSLError):
+        return f"The certificate of {where} is not accepted. DOCKBARE_HOSTING_VERIFY_TLS=false allows it."
+    if isinstance(e, requests.Timeout):
+        return f"No answer from {where} in time."
+    if re.search(r"resolve|Name or service not known|name resolution|nodename", text):
+        return f"The name in {where} is not known here. Dockbare has to be in the same Docker network."
+    if "refused" in text:
+        return f"Nothing listens at {where}. The port is wrong or the service is not running."
+    if "unreachable" in text:
+        return f"There is no way to {where}."
+    return f"{where}: {e.__class__.__name__}"
 
 
 class HostingError(Exception):
@@ -201,7 +221,7 @@ class Portainer:
             r = requests.request(method, f"{self.url}/api{path}", json=body, params=params or None, headers=self._headers,
                                  timeout=timeout, verify=self.verify, allow_redirects=False)
         except requests.RequestException as e:
-            raise HostingError("portainer", f"Portainer does not answer: {e.__class__.__name__}") from e
+            raise HostingError("portainer", f"Portainer does not answer. {_why(e, self.url)}") from e
         if r.status_code // 100 != 2:
             try:
                 d = r.json()
@@ -283,7 +303,7 @@ class ProxyManager:
         try:
             return requests.request(method, f"{self.url}/api{path}", json=body, headers=headers, timeout=timeout, verify=self.verify, allow_redirects=False)
         except requests.RequestException as e:
-            raise HostingError("proxy", f"Nginx Proxy Manager does not answer: {e.__class__.__name__}") from e
+            raise HostingError("proxy", f"Nginx Proxy Manager does not answer. {_why(e, self.url)}") from e
 
     @staticmethod
     def _message(r) -> str:
@@ -356,6 +376,8 @@ class ProxyManager:
 
 # ---------------------------------------------------------------- the jobs
 class Hosting:
+    steady, pause = float(STEADY), 1.0
+
     def __init__(self, manager: Manager, muffin):
         self.m, self.muffin = manager, muffin
         s = manager.settings.hosting
@@ -474,8 +496,29 @@ class Hosting:
         return result
 
     # ------------------------------------------------------------ each job
+    def _check_proxy(self) -> None:
+        """Before anything is changed: without the proxy nobody could open the website."""
+        try:
+            self.proxy.hosts()
+        except HostingError as e:
+            if "does not answer" in e.detail and (hint := self._find_proxy()):
+                raise HostingError(e.code, f"{e.detail} {hint}") from e
+            raise
+
+    def _find_proxy(self) -> str:
+        """Where the proxy manager really is, if it runs on this server."""
+        try:
+            found = self.m.docker.containers_of_image("nginx-proxy-manager")
+            own = self.m.docker.own_networks()
+        except DockerError:
+            return ""
+        if not found:
+            return "No running container of Nginx Proxy Manager was found on this server."
+        return " ".join(f"It runs as “{c['name']}” in: {', '.join(c['networks']) or '-'}." for c in found) + (f" Dockbare is in: {', '.join(own)}." if own else "")
+
     def publish(self, slug: str, args: dict) -> dict:
         name = stack_name(slug)
+        self._check_proxy()
         if args.get("source") == "git":
             repo = args.get("repo")
             if not isinstance(repo, str) or not re.fullmatch(r"https://[^\s@?#]{1,290}", repo) or ".." in repo or not any(repo.startswith(g) for g in self.git):
@@ -537,19 +580,44 @@ class Hosting:
     def _connect(self, slug: str, args: dict, wait: float = 60) -> None:
         """Wait for the container that answers and let the proxy reach it under the name of the stack."""
         service = _shape(SERVICE, args.get("service") or "web", "service")
-        until = time.time() + wait
+        until, first, up = time.time() + wait, {}, {}
         while True:
-            found = [c for c in self.m.docker.project_containers(stack_name(slug)) if c["service"] == service]
-            if any(c["state"] == "running" for c in found):
-                break
-            if not found and self.m.docker.project_containers(stack_name(slug)):
+            found = [c for c in self.m.docker.site_containers(stack_name(slug)) if c["service"] == service]
+            if not found and self.m.docker.site_containers(stack_name(slug)):
                 raise HostingError("service", f"The Compose file has no service “{service}”.")
+            # One that crashes and starts again is "running" now and then, so one look is not enough.
+            steady = []
+            for c in found:
+                run = self.m.docker.container_run(c["id"])
+                first.setdefault(c["id"], run["restarts"])
+                if c["state"] == "running" and run["running"]:
+                    if up.get(c["id"], (None,))[0] != run["started"]:
+                        up[c["id"]] = (run["started"], time.time())
+                    if time.time() - up[c["id"]][1] >= self.steady:
+                        steady.append(c)
+                else:
+                    up.pop(c["id"], None)
+                if run["restarts"] - first[c["id"]] >= MAX_RESTARTS:
+                    raise HostingError("service", self._crash(service, c["id"], run))
+            if steady:
+                break
             if time.time() > until:
-                raise HostingError("service", f"The container “{service}” is not running.")
-            self._stop.wait(1)
-        for c in found:
-            if c["state"] == "running":
-                self.m.docker.connect_network(c["id"], self.network, stack_name(slug))
+                raise HostingError("service", self._crash(service, found[0]["id"], self.m.docker.container_run(found[0]["id"])) if found
+                                   else f"The container “{service}” is not running.")
+            self._stop.wait(self.pause)
+        for c in steady:
+            self.m.docker.connect_network(c["id"], self.network, stack_name(slug))
+
+    def _crash(self, service: str, cid: str, run: dict) -> str:
+        """With the last lines of its log, which say more than any code."""
+        text = f"The container “{service}” does not stay up (exit code {run['exit_code']}, {run['restarts']} restarts)."
+        if run["error"]:
+            text += f" {run['error'][:200]}"
+        try:
+            lines = [t[:250] for _, t in self.m.docker.container_logs(cid, tail=5)]
+        except DockerError:
+            lines = []
+        return "\n".join([text, *lines])[:1000]
 
     def _own_hosts(self, slug: str) -> tuple[dict | None, dict | None]:
         """The test address and the real one, as far as they are there."""
@@ -636,7 +704,7 @@ class Hosting:
         self.portainer.switch(self._stack(slug), on=False)
 
     def restart(self, slug: str, args: dict) -> None:
-        found = self.m.docker.project_containers(stack_name(slug))
+        found = self.m.docker.site_containers(stack_name(slug))
         if not found:
             raise HostingError("docker", "There are no containers. Start the website instead.")
         for c in found:
@@ -646,7 +714,7 @@ class Hosting:
         self._connect(slug, args)
 
     def logs(self, slug: str, args: dict) -> dict:
-        found = self.m.docker.project_containers(stack_name(slug))
+        found = self.m.docker.site_containers(stack_name(slug))
         lines = sorted((at, f"{c['service']}: " if len(found) > 1 else "", text)
                        for c in found for at, text in self.m.docker.container_logs(c["id"], tail=LOG_LINES))[-LOG_LINES:]
         return {"output": "\n".join(f"{time.strftime('%d.%m. %H:%M:%S', time.localtime(at))} {who}{text[:500]}" for at, who, text in lines)}
@@ -669,7 +737,7 @@ class Hosting:
         """None when it cannot be found out, which is something else than down."""
         try:
             stacks = self.portainer.stacks()
-            containers = self.m.docker.project_containers(None)
+            containers = self.m.docker.site_containers(None)
         except (HostingError, DockerError) as e:
             log.warning("The state of the websites is not known: %s", e)
             return None

@@ -153,10 +153,17 @@ def site(muffin, monkeypatch):  # noqa: F811
     monkeypatch.setattr(mod, "_addresses", lambda n: {"5.5.5.5"} if n.endswith(".lab") else set() if n == "none.example" else {"6.6.6.6"})
     monkeypatch.setattr(h, "_download", lambda url: zipped({"index.html": url}))
     docker = core.manager.docker
-    monkeypatch.setattr(docker, "project_containers", lambda p: [
+    monkeypatch.setattr(docker, "site_containers", lambda p: [
         {"id": f"c-{x['Name']}", "name": x["Name"], "state": "running", "project": x["Name"], "service": "web"}
         for x in s.stacks if x["Status"] == 1 and p in (None, x["Name"])], raising=False)
-    s.connected, s.shown = [], []
+    s.connected, s.shown, s.runs = [], [], []
+    up = {"running": True, "started": "1", "restarts": 0, "exit_code": 0, "error": ""}
+    monkeypatch.setattr(docker, "container_run", lambda cid: s.runs.pop(0) if s.runs else up, raising=False)
+    monkeypatch.setattr(docker, "containers_of_image", lambda part: [{"name": "npm", "networks": ["web"]}], raising=False)
+    monkeypatch.setattr(docker, "own_networks", lambda: ["dockbare_default"], raising=False)
+    monkeypatch.setattr(docker, "container_logs", lambda cid, tail: [(1.0, "exec /usr/bin/caddy: operation not permitted")], raising=False)
+    monkeypatch.setattr(h, "steady", 0)
+    monkeypatch.setattr(h, "pause", 0)
     monkeypatch.setattr(docker, "connect_network", lambda *a: s.connected.append(a), raising=False)
     monkeypatch.setattr(docker, "remove_volume", docker.vols.discard, raising=False)
     monkeypatch.setattr(h.portainer, "pause", 0)
@@ -174,6 +181,7 @@ def test_publishing_files(site):
     assert core.manager.docker.volume_exists("muffin_anna") and s.shown[-1] == ("muffin_anna", 2)
     compose = s.files[s.stacks[0]["Id"]]
     assert s.stacks[0]["Name"] == "muffin-anna" and 'name: "muffin_anna"' in compose and 'aliases: ["muffin-anna"]' in compose
+    assert "no-new-privileges" not in compose
     assert s.connected == [("c-muffin-anna", "proxy", "muffin-anna")]
     host = s.hosts[0]
     assert (host["domain_names"], host["forward_host"], host["forward_port"], host["ssl_forced"]) == (["anna.test.lab"], "muffin-anna", 80, True)
@@ -183,6 +191,36 @@ def test_publishing_files(site):
     assert job("publish", number=3, url="https://muffin.example/y")["ok"] and s.shown[-1] == ("muffin_anna", 3)
     assert s.made("POST", "PUT", "DELETE") == []
     assert h.states() == {"anna": "running"}
+
+
+def test_a_container_that_keeps_crashing_is_not_online(site):
+    core, h, s, job = site
+    # it is "running" for a moment each time, which one look would take for good
+    h.steady = 60
+    s.runs = [{"running": n % 2 == 0, "started": str(n), "restarts": 3 + n, "exit_code": 255, "error": ""} for n in range(9)]
+    r = job("publish", number=1, url="x")
+    assert r["error"] == "service" and "exit code 255" in r["detail"] and "operation not permitted" in r["detail"]
+    assert s.hosts == [] and s.connected == [], "no address leads to it"
+
+
+def test_restarts_from_before_do_not_count(site):
+    core, h, s, job = site
+    s.runs = [{"running": True, "started": "1", "restarts": 40, "exit_code": 0, "error": ""}] * 2
+    assert job("publish", number=1, url="x")["ok"]
+
+
+def test_a_proxy_that_does_not_answer_is_found_out_first(site, monkeypatch):
+    core, h, s, job = site
+    for error, said in ((mod.requests.ConnectionError("Failed to resolve 'npm'"), "The name in npm is not known here"),
+                        (mod.requests.ConnectionError("[Errno 111] Connection refused"), "Nothing listens at npm"),
+                        (mod.requests.ConnectTimeout(), "No answer from npm in time")):
+        def request(method, url, error=error, **k):
+            raise error
+        monkeypatch.setattr(mod.requests, "request", request)
+        r = job("publish", number=1, url="x")
+        assert r["error"] == "proxy" and said in r["detail"]
+        assert "It runs as “npm” in: web. Dockbare is in: dockbare_default." in r["detail"]
+    assert s.stacks == [] and s.shown == [], "nothing was put on the server"
 
 
 def test_older_proxy_managers_want_an_address_for_certificates(site):
@@ -299,6 +337,18 @@ def test_asking_for_jobs(site, monkeypatch):
     assert h.poll() is False and [r["id"] for r in sent[-1]["results"]] == [5]
     monkeypatch.undo()
     assert [r["id"] for r in h._results] == [5], "sent again until Muffin has it"
+
+
+def test_no_method_of_docker_is_defined_twice():
+    """The later one would silently replace the other, as once happened to the one for stack backups."""
+    import ast
+    import inspect
+
+    from dockbare import dockerctl
+    for c in ast.walk(ast.parse(inspect.getsource(dockerctl))):
+        if isinstance(c, ast.ClassDef):
+            seen = [f.name for f in c.body if isinstance(f, ast.FunctionDef) and not f.decorator_list]
+            assert len(seen) == len(set(seen)), sorted({n for n in seen if seen.count(n) > 1})
 
 
 def test_off_without_all_settings(muffin):  # noqa: F811

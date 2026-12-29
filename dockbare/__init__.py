@@ -1,6 +1,6 @@
 """Dockbare — Docker volume backup, mirroring, encryption and recovery."""
 
-__version__ = "3.5.0"
+__version__ = "3.5.1"
 APP_NAME = "Dockbare"
 
 

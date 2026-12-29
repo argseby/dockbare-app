@@ -217,7 +217,7 @@ last 300 log lines, remove. There is no way to send a command. **Whoever has the
 Muffin can use them, so treat both like access to this server.**
 
 - **Files** come as a ZIP from Muffin and go into the volume `muffin_<name>`. The stack `muffin-<name>` serves them
-  with Caddy, read-only and without any rights. A new release is switched over in one step, without a new container.
+  with Caddy, read-only and with no other right than to listen on port 80. A new release is switched over in one step, without a new container.
 - **A repository** is deployed by Portainer with its own Compose file. The service that answers is connected with the
   proxy network, so the file does not have to name it, and `ports:` is not needed. Environment variables are entered
   in Portainer and stay. Compose files can do anything on the server, so allow only your own account.
@@ -225,6 +225,14 @@ Muffin can use them, so treat both like access to this server.**
   Cloudflare or similar, set `DOCKBARE_HOSTING_CHECK_DNS=false`. An external check for it is added under Uptime.
 - **Removing** deletes the stack, its addresses and certificates and the volume with the files. Volumes of a stack from
   a repository stay.
+
+A website counts as published once its container has stayed up for a few seconds. If a job fails, Muffin shows why:
+
+| Message | What to do |
+|---|---|
+| The name in … is not known here | Dockbare is not in the network of Nginx Proxy Manager, or `DOCKBARE_NPM_URL` has another name than the container. The message says where both of them are. |
+| Nothing listens at … | The port in `DOCKBARE_NPM_URL` is the one of the admin page inside the container, normally 81, whatever `ports:` says. |
+| The container “web” does not stay up | The last lines of its log follow. `operation not permitted` and `exec format error` mean that Docker could not start the program at all. |
 
 Only stacks called `muffin-…` and proxy hosts that lead to them are ever changed. Everything is written under Logs.
 Tested with Portainer 2.45 and Nginx Proxy Manager 2.17.

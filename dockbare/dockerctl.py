@@ -385,7 +385,7 @@ class DockerCtl:
             raise DockerError(f"Cannot read container stats: {e}") from e
         return parse_stats(s)
 
-    def project_containers(self, project: str | None) -> list[dict]:
+    def site_containers(self, project: str | None) -> list[dict]:
         """The containers of one Compose project, or of all of them."""
         label = "com.docker.compose.project"
         try:
@@ -394,6 +394,31 @@ class DockerCtl:
             raise DockerError(f"Cannot list containers: {e}") from e
         return [{"id": c["Id"], "name": (c.get("Names") or ["/?"])[0].lstrip("/"), "state": c.get("State") or "",
                  "project": (c.get("Labels") or {}).get(label), "service": (c.get("Labels") or {}).get("com.docker.compose.service")} for c in cs]
+
+    def container_run(self, cid: str) -> dict:
+        """Whether a container is up right now, since when, and how often it was started again."""
+        try:
+            a = self.client.api.inspect_container(cid)
+        except NotFound:
+            return {"running": False, "started": "", "restarts": 0, "exit_code": None, "error": "It is gone."}
+        except DockerException as e:
+            raise DockerError(f"Cannot look at the container: {_api_message(e)}") from e
+        s = a.get("State") or {}
+        return {"running": bool(s.get("Running")) and not s.get("Restarting"), "started": s.get("StartedAt") or "",
+                "restarts": int(a.get("RestartCount") or 0), "exit_code": s.get("ExitCode"), "error": s.get("Error") or ""}
+
+    def containers_of_image(self, part: str) -> list[dict]:
+        """The running containers whose image has ``part`` in its name, and their networks."""
+        try:
+            cs = self.client.api.containers()
+        except DockerException as e:
+            raise DockerError(f"Cannot list containers: {e}") from e
+        return [{"name": (c.get("Names") or ["/?"])[0].lstrip("/"), "networks": sorted((c.get("NetworkSettings") or {}).get("Networks") or {})}
+                for c in cs if part in (c.get("Image") or "")]
+
+    def own_networks(self) -> list[str]:
+        own = self.own_container()
+        return sorted(((own.attrs or {}).get("NetworkSettings") or {}).get("Networks") or {}) if own is not None else []
 
     def connect_network(self, cid: str, network: str, alias: str) -> None:
         """Make a container known in a network under another name. Does nothing if it is already."""
