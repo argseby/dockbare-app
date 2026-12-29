@@ -12,6 +12,8 @@ import pytest
 from dockbare import hosting as mod
 from dockbare.config import load_settings
 from dockbare.hosting import Hosting, HostingError, zip_to_tar
+from dockbare.manager import ManagerError
+from tests.conftest import container
 from tests.test_muffin import Answer, muffin  # noqa: F401  (fixture)
 from tests.test_peers_remotes import uptime_app  # noqa: F401  (fixture)
 
@@ -295,6 +297,114 @@ def test_switching_and_removing(site):
     assert job("start")["error"] == "portainer"
     s.fail["GET /stacks"] = Reply(500, {"message": "x"})
     assert h.states() is None
+
+
+def on_server(core, *containers):
+    core.manager.docker.base.containers = list(containers)
+    core.manager.docker.base.vols.update(v for c in containers for v in c["volumes"])
+
+
+def test_a_backup_comes_with_the_real_address(site, monkeypatch):
+    core, h, s, job = site
+    m, started = core.manager, []
+    monkeypatch.setattr(m.stacks, "run_now", started.append)
+    monkeypatch.setattr(m, "list_remotes", lambda *a, **k: [{"id": "r1", "enabled": True}, {"id": "r2", "enabled": False}])
+    on_server(core, container("web-1", volumes=["muffin_anna"], project="muffin-anna"))
+    job("publish", number=1, url="x")
+    assert m.stacks.list_schedules() == [] and started == [], "the test address needs none"
+    assert job("domain", domains=["anna.lab"])["ok"]
+    [b] = m.stacks.list_schedules()
+    assert (b["name"], b["resolved"], b["mode"], b["time"], b["enabled"]) == ("muffin-anna", ["muffin_anna"], "daily", "03:00", True)
+    assert b["remotes"] == ["r1"] and b["stop_containers"] is False and started == ["muffin-anna"], "the first one at once"
+    # as long as there is no backup, it is tried again
+    job("domain", domains=["anna.lab"])
+    assert len(started) == 2
+    monkeypatch.setattr(m, "list_backups", lambda volume=None: [{"volume": "muffin_anna", "created_at": 1.0}])
+    # whatever the studio decides in Dockbare stays
+    m.stacks.save("muffin-anna", {"time": "05:00"})
+    job("domain", domains=["neu.lab"])
+    assert m.stacks.get("muffin-anna")["time"] == "05:00" and len(started) == 2
+    m.stacks.delete("muffin-anna")
+    job("publish", number=2, url="x")
+    assert m.stacks.list_schedules() == []
+    # without the address there is nothing to save, and with one it starts again
+    job("domain", domains=[])
+    job("domain", domains=["anna.lab"])
+    assert m.stacks.get("muffin-anna") and len(started) == 3
+    job("domain", domains=[])
+    assert m.stacks.list_schedules() == []
+
+
+def test_a_backup_of_a_repository(site, monkeypatch):
+    core, h, s, job = site
+    m, started = core.manager, []
+    monkeypatch.setattr(m.stacks, "run_now", started.append)
+    git = {"source": "git", "repo": "https://git.example/studio/shop", "ref": "refs/heads/main", "compose_file": "docker-compose.yml", "port": 3000}
+    job("publish", **git)
+    assert job("domain", **git, domains=["anna.lab"])["ok"] and m.stacks.list_schedules() == [], "there is nothing to save"
+    on_server(core, container("app-1", volumes=["up"], project="muffin-anna"), container("db-1", volumes=["data"], project="muffin-anna", engine="postgres"))
+    assert job("publish", **git)["ok"]
+    b = m.stacks.get("muffin-anna")
+    assert b["resolved"] == ["data", "up"] and b["methods"] == {"data": "dump"} and b["stop_containers"] is True
+    assert job("remove")["ok"] and m.stacks.list_schedules() == []
+
+
+def test_an_own_schedule_is_left_alone(site, monkeypatch):
+    core, h, s, job = site
+    m = core.manager
+    monkeypatch.setattr(m.stacks, "run_now", lambda name: pytest.fail("not asked for"))
+    on_server(core, container("web-1", volumes=["muffin_anna"], project="muffin-anna"))
+    job("publish", number=1, url="x")
+    m.save_schedule("muffin_anna", {"mode": "daily", "time": "01:00"})
+    job("domain", domains=["anna.lab"])
+    assert m.stacks.list_schedules() == [] and m.get_schedule("muffin_anna")["time"] == "01:00"
+    job("domain", domains=[])
+    assert m.get_schedule("muffin_anna")
+
+
+def test_a_backup_that_fails_does_not_stop_the_address(site, monkeypatch):
+    core, h, s, job = site
+
+    def refuse(name):
+        raise ManagerError("busy")
+    monkeypatch.setattr(core.manager.stacks, "run_now", refuse)
+    on_server(core, container("web-1", volumes=["muffin_anna"], project="muffin-anna"))
+    job("publish", number=1, url="x")
+    assert job("domain", domains=["anna.lab"])["ok"]
+    assert any(e["kind"] == "hosting.backup" for e in core.manager.list_events())
+
+
+def test_the_last_backup_of_a_website_is_reported(site, monkeypatch):
+    core, h, s, job = site
+    monkeypatch.setattr(core.manager.stacks, "run_now", lambda name: None)
+    on_server(core, container("web-1", volumes=["muffin_anna"], project="muffin-anna"))
+    job("publish", number=1, url="x")
+    key = job("domain", domains=["anna.lab"])["service"]
+    last = lambda: {x["key"]: x for x in core.muffin.report()["services"]}[key]["last_backup"]  # noqa: E731
+    assert last() is None
+    monkeypatch.setattr(core.manager, "list_backups", lambda volume=None: [
+        {"volume": "muffin_anna", "created_at": 500.0}, {"volume": "muffin_anna", "created_at": 900.0}, {"volume": "other", "created_at": 1.0}])
+    assert last() == 900.0
+
+
+SCRIPT = "https://muffin.example/functions/v1/site-content/" + "a" * 64 + ".js"
+
+
+def test_a_script_goes_into_every_page(site, monkeypatch):
+    core, h, s, job = site
+    tag = f'<script src="{SCRIPT}" defer></script>'
+    pages = {"index.html": "<head><title>ä</title></HEAD><body></body>", "a/b.HTM": "<body>x</body>", "part.html": "<p>",
+             "own.html": f"<head>{tag}</head>", "a.js": "'</head>'"}
+    monkeypatch.setattr(h, "_download", lambda url: zipped(pages))
+    assert job("publish", number=1, url="x", script=SCRIPT)["script"] is True
+    data = next(x[1] for x in s.shown if x[0] == "muffin_anna" and isinstance(x[1], bytes))
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        got = {n.removeprefix("releases/1/"): t.extractfile(n).read().decode() for n in t.getnames()}
+    assert got == {"index.html": f"<head><title>ä</title>{tag}\n</HEAD><body></body>", "a/b.HTM": f"<body>x{tag}\n</body>", "part.html": "<p>",
+                   "own.html": pages["own.html"], "a.js": "'</head>'"}
+    assert "script" not in job("publish", number=2, url="x")
+    for bad in ("https://evil.example/x.js", "https://muffin.example.evil/x.js", 'https://muffin.example/x"><b>.js', "https://muffin.example/x.js?a", 5):
+        assert job("publish", number=3, url="x", script=bad)["error"] == "files"
 
 
 def test_only_known_jobs(site):

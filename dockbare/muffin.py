@@ -78,13 +78,15 @@ class Muffin:
         targets += [(CHECK_PREFIX + cid, c["name"], [CHECK_PREFIX + cid], True)
                     for cid, c in checks.items() if c["enabled"] and CHECK_PREFIX + cid not in grouped]
         last_backup = self._last_backups()
+        # Websites from Muffin are reported by their external check, which has no volumes.
+        hosted = self.hosting.last_backups() if self.hosting and self.hosting.enabled else {}
         windows = [a for a in up.announcements(public_only=True, limit=400)
                    if a["type"] == "maintenance" and a["ends_at"] >= now - MAINTENANCE_KEEP]
         covered: dict[int, list[str]] = {a["id"]: [] for a in windows}
         items = []
         for key, name, members, any_down in targets:
             items.append({"key": key, "name": name, **self._state(members, any_down, checks), **self._history(members, any_down, now),
-                          "last_backup": self._oldest(last_backup, members)})
+                          "last_backup": self._oldest({**last_backup, **hosted}, members)})
             for a in windows:
                 if any(up._covers(a, m) for m in members):
                     covered[a["id"]].append(key)

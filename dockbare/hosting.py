@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .dockerctl import DockerError
-from .manager import Manager
+from .manager import Manager, ManagerError
 from .uptime import CHECK_PREFIX
 
 log = logging.getLogger("dockbare.hosting")
@@ -42,6 +42,7 @@ MAX_UNPACKED = 250 * 1024 * 1024
 LOG_LINES = 300
 STEADY = 5          # seconds a container has to stay up before it counts as started
 MAX_RESTARTS = 5
+BACKUP_AT = "03:00"
 
 SLUG = re.compile(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
 DOMAIN = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
@@ -165,7 +166,17 @@ def _clean_name(name: str) -> str | None:
     return posixpath.join(*parts)
 
 
-def zip_to_tar(data: bytes, folder: str, out) -> int:
+def with_script(page: bytes, script: str) -> bytes:
+    """The page with a script of Muffin in it, unless it is there already."""
+    if script.encode() in page:
+        return page
+    for end in (rb"</head\s*>", rb"</body\s*>"):
+        if m := re.search(end, page, re.IGNORECASE):
+            return page[:m.start()] + f'<script src="{script}" defer></script>\n'.encode() + page[m.start():]
+    return page
+
+
+def zip_to_tar(data: bytes, folder: str, out, script: str = "") -> int:
     """Write the files of a ZIP as a tar below ``folder``. Returns how many there are."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
@@ -198,6 +209,8 @@ def zip_to_tar(data: bytes, folder: str, out) -> int:
             left -= len(content)
             if left < 0:
                 raise HostingError("files", f"More than {MAX_UNPACKED // 1024 // 1024} MB unpacked.")
+            if script and name.lower().endswith((".html", ".htm")):
+                content = with_script(content, script)
             _add(tar, f"{folder}/{name}", content)
     return len(files)
 
@@ -532,7 +545,9 @@ class Hosting:
         test = f"{slug}.{self.test_domain}"
         self._put_host(slug, args, [test], self._own_hosts(slug)[0])
         self._watch_on(slug, True)  # it may have been stopped
-        return {"address": f"https://{test}"}
+        if self._own_hosts(slug)[1]:
+            self._protect(slug, args)  # a repository may have its first volume now
+        return {"address": f"https://{test}", **({"script": True} if args.get("script") and args.get("source") != "git" else {})}
 
     def _compose(self, slug: str) -> str:
         return COMPOSE % {"stack": stack_name(slug), "volume": volume_name(slug), "network": self.network,
@@ -546,9 +561,10 @@ class Hosting:
         number, volume = args.get("number"), volume_name(slug)
         if not isinstance(number, int) or isinstance(number, bool) or number < 1:
             raise HostingError("unknown", "Not a valid release.")
+        script = self._script(args.get("script"))
         data = self._download(args.get("url"))
         with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as f:
-            zip_to_tar(data, f"releases/{number}", f)
+            zip_to_tar(data, f"releases/{number}", f, script)
             f.seek(0)
             if not self.m.docker.volume_exists(volume):
                 self.m.docker.create_volume(volume)
@@ -559,6 +575,15 @@ class Hosting:
         self.m.docker.restore_archive(volume, iter([settings.getvalue()]), clear=False)
         # In one step, so nobody gets half of each. The one before stays until next time.
         self.m.docker.switch_release(volume, number)
+
+    def _script(self, url) -> str:
+        """What Muffin wants in every page, such as for the visitor numbers. Only its own script."""
+        if not url:
+            return ""
+        ours = urlsplit(self.muffin.url)
+        if not isinstance(url, str) or not re.fullmatch(re.escape(f"{ours.scheme}://{ours.netloc}/") + r"[A-Za-z0-9/_-]{1,300}\.js", url):
+            raise HostingError("files", "The script is not where Muffin is.")
+        return url
 
     def _download(self, url) -> bytes:
         ours, theirs = urlsplit(self.muffin.url), urlsplit(url if isinstance(url, str) else "")
@@ -663,9 +688,12 @@ class Hosting:
             if real:
                 self.proxy.delete_host(real)
             self._watch(slug, None)
+            self._unprotect(slug)
             return {}
         self._put_host(slug, args, names, real)
-        return {"service": self._watch(slug, names[0])}
+        service = self._watch(slug, names[0])
+        self._protect(slug, args)
+        return {"service": service}
 
     # --- the check from outside, which also tells the client how the website is
     def _watch(self, slug: str, name: str | None) -> str | None:
@@ -687,6 +715,62 @@ class Hosting:
         c = self.m.uptime.get_check(cid) if cid else None
         if c and c["enabled"] != on:
             self.m.uptime.save_check({"enabled": on}, cid)
+
+    # --- the daily backup. A website that only has its test address needs none.
+    def _volumes(self, slug: str) -> dict:
+        return self.m.stacks.projects(max_age=0).get(stack_name(slug)) or {"volumes": [], "engines": {}}
+
+    def _protect(self, slug: str, args: dict) -> None:
+        """Once for each website. What was changed or deleted in Dockbare afterwards stays that way."""
+        name, setting = stack_name(slug), f"hosting_backup:{slug}"
+        try:
+            found = self._volumes(slug)
+            volumes = found["volumes"]
+            if self.m.db.get_setting(setting):
+                # The first one failed, so it is made up for. The schedule itself is left as it is.
+                if self.m.stacks.get(name) and not self.m.stacks.busy(name) and not any(b["volume"] in volumes for b in self.m.list_backups()):
+                    self.m.stacks.run_now(name)
+                return
+            if not volumes or self.m.stacks.get(name) or any(self.m.stacks.covering(v) or self.m.get_schedule(v) for v in volumes):
+                return
+            git = args.get("source") == "git"
+            self.m.stacks.save(name, {
+                "project": name, "volumes": None, "mode": "daily", "time": BACKUP_AT,
+                "remotes": [r["id"] for r in self.m.list_remotes() if r["enabled"]],
+                # Finished files are only read, so the website stays online meanwhile.
+                "stop_containers": git, "methods": {v: "dump" for v in volumes if v in found["engines"]}}, create=True)
+            self.m.db.set_setting(setting, True)
+            self.m.stacks.run_now(name)
+        except (ManagerError, DockerError) as e:
+            # The website is online all the same.
+            self.m.event("warning", "hosting.backup", f"Website {slug}: the daily backup could not be set up: {e}")
+
+    def _unprotect(self, slug: str) -> None:
+        """Only the schedule. Backups that exist stay."""
+        if self.m.db.get_setting(f"hosting_backup:{slug}"):
+            if self.m.stacks.get(stack_name(slug)):
+                self.m.stacks.delete(stack_name(slug))
+            self.m.db.set_setting(f"hosting_backup:{slug}", False)
+
+    def last_backups(self) -> dict[str, float]:
+        """Key of the check of a website -> when all of its volumes that get backups were last saved."""
+        latest: dict[str, float] = {}
+        for b in self.m.list_backups():
+            latest[b["volume"]] = max(latest.get(b["volume"], 0), b["created_at"])
+        if not latest:
+            return {}
+        out = {}
+        try:
+            projects = self.m.stacks.projects()
+        except DockerError as e:
+            log.debug("No volumes of the websites: %s", e)
+            return {}
+        for row in self.m.db.query("SELECT key FROM settings WHERE key LIKE 'hosting_check:%'"):
+            cid = self.m.db.get_setting(row["key"])
+            volumes = (projects.get(stack_name(row["key"].split(":", 1)[1])) or {}).get("volumes") or []
+            if cid and (at := [latest[v] for v in volumes if v in latest]):
+                out[CHECK_PREFIX + cid] = min(at)
+        return out
 
     # --- switching
     def _stack(self, slug: str) -> dict:
@@ -724,6 +808,7 @@ class Hosting:
             if h:
                 self.proxy.delete_host(h)
         self._watch(slug, None)
+        self._unprotect(slug)
         if s := self.portainer.stacks().get(stack_name(slug)):
             self.portainer.delete(s)
         # The files came from Muffin. Volumes of a stack from a repository are never touched.

@@ -222,9 +222,14 @@ Muffin can use them, so treat both like access to this server.**
   proxy network, so the file does not have to name it, and `ports:` is not needed. Environment variables are entered
   in Portainer and stay. Compose files can do anything on the server, so allow only your own account.
 - **A domain** is only set up when it already leads to this server, because Let's Encrypt allows few failures. Behind
-  Cloudflare or similar, set `DOCKBARE_HOSTING_CHECK_DNS=false`. An external check for it is added under Uptime.
+  Cloudflare or similar, set `DOCKBARE_HOSTING_CHECK_DNS=false`. An external check for it is added under Uptime,
+  and a schedule `muffin-<name>` that backs the website up daily at 03:00 to all enabled remotes. It runs once right
+  away. For a repository it covers the volumes of the stack, databases with a dump. Change or delete it under
+  Schedules as you like, it is not put back. A website with only its test address has neither.
+- **Visitor numbers**: if Muffin asks for it, its script is put into the pages of a website from files while they are
+  unpacked. Only a script from Muffin's own address is accepted. Repositories are not changed.
 - **Removing** deletes the stack, its addresses and certificates and the volume with the files. Volumes of a stack from
-  a repository stay.
+  a repository stay. Removing the website or its domain also ends the schedule. Backups that exist are kept.
 
 A website counts as published once its container has stayed up for a few seconds. If a job fails, Muffin shows why:
 
