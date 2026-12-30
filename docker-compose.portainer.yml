@@ -2,6 +2,7 @@
 # Everything you may need to change comes from the stack's environment variables (Portainer writes
 # them to stack.env, which is also handed to the container). Defaults are in ${VAR:-default}.
 #
+#   IMAGE_TAG              release to run, e.g. v3.7.0               (default: latest)
 #   PROXY_NETWORK          existing proxy-network network to join      (default: proxy-network)
 #   DOCKBARE_HOST          public host name for the Traefik labels     (default: backup.example.com)
 #   DOCKBARE_DATA_VOLUME / DOCKBARE_BACKUPS_VOLUME   names of the Docker volumes (defaults: dockbare_data / dockbare_backups)
@@ -9,9 +10,8 @@
 # plus the application variables from .env.example (DOCKBARE_ADMIN_PASSWORD, keys, ...).
 services:
   dockbare:
-    build: .                                   # built from this repo by Portainer on every update
-    image: dockbare:${DOCKBARE_BUILD:-portainer}
-    pull_policy: build                         # never try to pull "dockbare" from a registry; always build
+    image: ghcr.io/argseby/dockbare:${IMAGE_TAG:-latest}
+    pull_policy: always                        # every redeploy checks the registry
     container_name: dockbare
     restart: unless-stopped
     env_file:

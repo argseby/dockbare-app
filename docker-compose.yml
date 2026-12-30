@@ -1,9 +1,9 @@
 services:
   dockbare:
-    # Built from this checkout on every "up" (pull_policy: build), so a git update always lands.
-    build: .
-    image: dockbare:${DOCKBARE_BUILD:-local}
-    pull_policy: build
+    # The published image. IMAGE_TAG pins a release (v3.7.0); every "up" checks the registry.
+    # To build from this checkout instead, add docker-compose.build.yml.
+    image: ghcr.io/argseby/dockbare:${IMAGE_TAG:-latest}
+    pull_policy: always
     container_name: dockbare
     restart: unless-stopped
     env_file:               # .env for a local checkout, stack.env when deployed as a Portainer git stack

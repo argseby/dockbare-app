@@ -84,10 +84,13 @@ PRs are welcome anyway: <https://github.com/argseby/dockbare-app>.
 ```bash
 git clone https://github.com/argseby/dockbare-app.git dockbare && cd dockbare
 cp .env.example .env
-docker run --rm -v "$PWD":/app -w /app python:3.12-slim sh -c "pip -q install -r requirements.txt && python -m dockbare gen-secret"
+docker run --rm ghcr.io/argseby/dockbare python -m dockbare gen-secret
 nano .env               # admin password, secret key, encryption key (paste the generated values)
-docker compose up -d --build
+docker compose up -d
 ```
+
+This runs the published image. To build from the checkout instead:
+`docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 Open http://127.0.0.1:5000/admin and sign in with the user/password from `.env`. The root URL `/` is the
 public status page (once enabled under Uptime → Settings); until then it shows a short note.
@@ -112,9 +115,15 @@ Both keep the database and the archives in the Docker volumes `dockbare_data` an
 which survive every stack update. Never point `DOCKBARE_DATA_PATH` at a relative `./data` in a git
 stack: Portainer checks each update out into a new directory and the database would start empty
 (remotes, schedules, 2FA gone; the dashboard warns when that happens). Absolute host paths are fine.
-Portainer builds the image from the repository on every stack update (`pull_policy: build`); leave
-Portainer's "re-pull image" option off, there is nothing to pull. `/api/health` shows the `build`
-fingerprint so you can see which version is actually running.
+Portainer runs the published image `ghcr.io/argseby/dockbare` and builds nothing. Set `IMAGE_TAG` to a
+release such as `v3.7.0`, and to update, change it and redeploy the stack. Without it, every redeploy
+takes the newest release. `/api/health` shows the version and the `build` fingerprint that are actually running.
+
+### Releases
+
+Raise the version in `dockbare/__init__.py` and `pyproject.toml` and push to `main`. The workflow
+`.github/workflows/release.yml` runs the tests, publishes the image for amd64 and arm64 and creates the
+tag and the GitHub release. A push without a new version is only tested. Do not push tags by hand.
 
 ## `.env`
 
