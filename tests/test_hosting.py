@@ -138,6 +138,8 @@ class Services:
             items.remove(x)
         elif method == "PUT":
             x.update(body)
+        elif rest.endswith(("/enable", "/disable")):
+            x["enabled"] = rest.endswith("/enable")
         return Reply(200, True)
 
     def made(self, *kinds):
@@ -170,6 +172,8 @@ def site(muffin, monkeypatch):  # noqa: F811
     monkeypatch.setattr(docker, "remove_volume", docker.vols.discard, raising=False)
     monkeypatch.setattr(h.portainer, "pause", 0)
     monkeypatch.setattr(docker, "switch_release", lambda *a: s.shown.append(a), raising=False)
+    s.kept = []
+    monkeypatch.setattr(docker, "keep_draft", s.kept.append, raising=False)
     monkeypatch.setattr(docker, "restore_archive", lambda v, t, clear=True: s.shown.append((v, b"".join(t))), raising=False)
 
     def job(action, **a):
@@ -180,7 +184,7 @@ def site(muffin, monkeypatch):  # noqa: F811
 def test_publishing_files(site):
     core, h, s, job = site
     assert job("publish", number=2, url="https://muffin.example/x") == {"ok": True, "address": "https://anna.test.lab", "id": 1}
-    assert core.manager.docker.volume_exists("muffin_anna") and s.shown[-1] == ("muffin_anna", 2)
+    assert core.manager.docker.volume_exists("muffin_anna") and s.shown[-1] == ("muffin_anna", "2", "current")
     compose = s.files[s.stacks[0]["Id"]]
     assert s.stacks[0]["Name"] == "muffin-anna" and 'name: "muffin_anna"' in compose and 'aliases: ["muffin-anna"]' in compose
     assert "no-new-privileges" not in compose
@@ -190,9 +194,72 @@ def test_publishing_files(site):
     assert host["certificate_id"] == s.certs[0]["id"] and s.certs[0]["meta"] == {}
     # the next release changes nothing but the files
     s.calls.clear()
-    assert job("publish", number=3, url="https://muffin.example/y")["ok"] and s.shown[-1] == ("muffin_anna", 3)
+    assert job("publish", number=3, url="https://muffin.example/y")["ok"] and s.shown[-1] == ("muffin_anna", "3", "current")
     assert s.made("POST", "PUT", "DELETE") == []
     assert h.states() == {"anna": "running"}
+
+
+def by_name(s, name):
+    return next(h for h in s.hosts if name in h["domain_names"])
+
+
+def test_a_draft_does_not_touch_the_website(site):
+    core, h, s, job = site
+    assert job("publish", number=1, url="x", target="draft") == {"ok": True, "address": "https://anna.test.lab", "id": 1}
+    assert s.shown[-1] == ("muffin_anna", "draft-1", "draft") and by_name(s, "anna.test.lab")["forward_port"] == 81
+    r = job("live", number=1, url="x", domains=["anna.lab", "www.anna.lab"], draft_on=False)
+    assert r["ok"] and r["service"].startswith("check:")
+    assert s.shown[-1] == ("muffin_anna", "1", "current")
+    assert by_name(s, "anna.lab")["forward_port"] == 80 and by_name(s, "anna.test.lab")["enabled"] is False
+    s.shown.clear()
+    assert job("publish", number=2, url="x", target="draft")["ok"], "the next draft is online again"
+    assert [x for x in s.shown if len(x) == 3] == [("muffin_anna", "draft-2", "draft")] and by_name(s, "anna.test.lab")["enabled"]
+    assert job("publish", number=1, url="x", target="live") == {"ok": True, "id": 1}, "only the files once more"
+    assert job("publish", number=1, url="x", target="both")["error"] == "unknown"
+
+
+def test_a_website_from_before_keeps_its_draft(site):
+    core, h, s, job = site
+    job("publish", number=1, url="x")
+    assert by_name(s, "anna.test.lab")["forward_port"] == 80
+    assert job("live", number=2, url="x", domains=["anna.lab"])["ok"]
+    assert s.kept == ["muffin_anna"] and by_name(s, "anna.test.lab")["forward_port"] == 81
+
+
+def test_nothing_changes_while_the_entry_is_missing(site):
+    core, h, s, job = site
+    job("publish", number=1, url="x", target="draft")
+    s.calls.clear(), s.shown.clear()
+    assert job("live", number=1, url="x", domains=["none.example"])["error"] == "dns"
+    assert s.shown == [] and s.made("POST", "PUT", "DELETE") == []
+    assert job("live", number=1, url="x", domains=[])["error"] == "unknown"
+
+
+def test_another_address_for_the_draft(site):
+    core, h, s, job = site
+    job("publish", number=1, url="x", target="draft")
+    r = job("draft", draft_names=["cafe.test.lab", "anna.test.lab"])
+    assert r["address"] == "https://cafe.test.lab" and len(s.hosts) == 1 and len(s.certs) == 1
+    assert job("draft", draft_names=["neu.cafe.lab"])["ok"], "also one of its own"
+    assert s.hosts[0]["domain_names"] == ["neu.cafe.lab"] and h._own_hosts("anna") == (s.hosts[0], None)
+    assert job("draft", draft_names=["neu.cafe.lab"], draft_on=False) == {"ok": True, "id": 1}
+    assert s.hosts[0]["enabled"] is False and len(s.certs) == 1
+    assert job("draft", draft_names=["neu.cafe.lab"])["ok"] and s.hosts[0]["enabled"]
+    s.hosts.append({"id": 99, "domain_names": ["shop.lab"], "forward_host": "shop"})
+    assert job("draft", draft_names=["shop.lab"])["error"] == "taken"
+    assert job("draft", draft_names=["x; y"])["error"] == "unknown"
+    assert job("remove")["ok"] and [x["id"] for x in s.hosts] == [99]
+
+
+def test_the_check_and_the_backup_can_be_off(site, monkeypatch):
+    core, h, s, job = site
+    monkeypatch.setattr(core.manager.stacks, "run_now", lambda name: None)
+    on_server(core, container("web-1", volumes=["muffin_anna"], project="muffin-anna"))
+    r = job("live", number=1, url="x", domains=["anna.lab"], watch=False, backup=False)
+    assert r["ok"] and r["service"] is None and core.uptime.checks() == [] and core.manager.stacks.list_schedules() == []
+    assert job("services", domains=["anna.lab"])["service"] and core.uptime.checks() and core.manager.stacks.get("muffin-anna")
+    assert job("services", domains=["anna.lab"], watch=False, backup=False)["ok"]
+    assert core.uptime.checks() == [] and core.manager.stacks.list_schedules() == []
 
 
 def test_a_container_that_keeps_crashing_is_not_online(site):

@@ -212,12 +212,17 @@ explains each one):
 
 Dockbare asks Muffin for jobs every 20 seconds (every 4 while someone works on a website) and does one after the
 other. Nothing is opened up for this, and the logins above never leave the server. The answer has to be signed
-with `DOCKBARE_MUFFIN_SECRET`, and only these jobs exist: publish, set the domain, start, stop, restart, read the
+with `DOCKBARE_MUFFIN_SECRET`, and only these jobs exist: publish, go live, change the
+address of the draft, set the domain, switch the check and the backup, start, stop, restart, read the
 last 300 log lines, remove. There is no way to send a command. **Whoever has the secret or a studio login in
 Muffin can use them, so treat both like access to this server.**
 
 - **Files** come as a ZIP from Muffin and go into the volume `muffin_<name>`. The stack `muffin-<name>` serves them
   with Caddy, read-only and with no other right than to listen on port 80. A new release is switched over in one step, without a new container.
+- **Drafts and the website** are apart: the container shows the website on port 80 and the draft on port 81, which is
+  never for search engines. A new draft does not change the website. The draft can have another name below the test
+  domain or a domain of its own, and an earlier name can go on working. Switched off, its proxy host is only disabled.
+  A website from before 3.7.0 changes over with its next job. A repository has only one version for both.
 - **A repository** is deployed by Portainer with its own Compose file. The service that answers is connected with the
   proxy network, so the file does not have to name it, and `ports:` is not needed. Environment variables are entered
   in Portainer and stay. Compose files can do anything on the server, so allow only your own account.
@@ -225,7 +230,7 @@ Muffin can use them, so treat both like access to this server.**
   Cloudflare or similar, set `DOCKBARE_HOSTING_CHECK_DNS=false`. An external check for it is added under Uptime,
   and a schedule `muffin-<name>` that backs the website up daily at 03:00 to all enabled remotes. It runs once right
   away. For a repository it covers the volumes of the stack, databases with a dump. Change or delete it under
-  Schedules as you like, it is not put back. A website with only its test address has neither.
+  Schedules as you like, it is not put back. Muffin can leave out the check or the backup. A website with only its test address has neither.
 - **Visitor numbers**: if Muffin asks for it, its script is put into the pages of a website from files while they are
   unpacked. Only a script from Muffin's own address is accepted. Repositories are not changed.
 - **Removing** deletes the stack, its addresses and certificates and the volume with the files. Volumes of a stack from

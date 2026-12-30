@@ -883,11 +883,20 @@ class DockerCtl:
             if not ok:
                 raise DockerError("Docker rejected the archive.")
 
-    def switch_release(self, volume: str, number: int) -> None:
-        """Show another folder of ``releases`` as ``current``. Keeps the one that was shown before."""
-        script = ('cd /data && old=$(readlink current || true) && ln -sfn "releases/$1" .next && mv -Tf .next current && cd releases && '
-                  'for d in *; do [ "$d" = "$1" ] || [ "releases/$d" = "$old" ] || rm -rf -- "./$d"; done')
-        self._run_helper(self.helper_image(), ["sh", "-c", script, "sh", str(int(number))], volume, "rw")
+    def switch_release(self, volume: str, folder: str, shown: str = "current") -> None:
+        """Show another folder of ``releases`` as ``current``, the website, or as ``draft``. What the
+        other one shows stays, and so does the one that was shown before."""
+        if not re.fullmatch(r"(draft-)?[0-9]+", folder) or shown not in ("current", "draft"):
+            raise DockerError("Not a valid release.")
+        script = ('cd /data && old=$(readlink "$2" || true) && ln -sfn "releases/$1" .next && mv -Tf .next "$2" && '
+                  'keep=" $old $(readlink current || true) $(readlink draft || true) " && cd releases && '
+                  'for d in *; do case "$keep" in *" releases/$d "*) ;; *) rm -rf -- "./$d";; esac; done')
+        self._run_helper(self.helper_image(), ["sh", "-c", script, "sh", folder, shown], volume, "rw")
+
+    def keep_draft(self, volume: str) -> None:
+        """Before there was a ``draft``, its address showed ``current``."""
+        script = 'cd /data && if [ ! -L draft ] && [ -L current ]; then ln -s "$(readlink current)" draft; fi'
+        self._run_helper(self.helper_image(), ["sh", "-c", script], volume, "rw")
 
     def clear_volume(self, volume: str) -> None:
         if not valid_volume_name(volume):

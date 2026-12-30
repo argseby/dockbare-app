@@ -51,19 +51,19 @@ COMPOSE_FILE = re.compile(r"[A-Za-z0-9._-][A-Za-z0-9._/-]{0,199}")
 SERVICE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
 NETWORK = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 
+# What visitors see and what the client looks at before are two websites in one container, so a new
+# draft never changes the website. The draft is never for search engines, whatever its address is.
 CADDYFILE = """{
 	admin off
 	auto_https off
 	persist_config off
 }
-:80 {
-	root * /srv/current
+(site) {
+	root * /srv/{args[0]}
 	encode zstd gzip
 	header X-Content-Type-Options nosniff
 	header Referrer-Policy strict-origin-when-cross-origin
 	header -Server
-	@test host *.%(test_domain)s
-	header @test X-Robots-Tag "noindex, nofollow"
 	@assets path *.woff2 *.webp *.jpg *.jpeg *.png *.svg *.css *.js *.ico
 	header @assets Cache-Control "public, max-age=3600"
 	@pages not path *.woff2 *.webp *.jpg *.jpeg *.png *.svg *.css *.js *.ico
@@ -81,7 +81,17 @@ CADDYFILE = """{
 		}
 	}
 }
+:80 {
+	@test host *.%(test_domain)s
+	header @test X-Robots-Tag "noindex, nofollow"
+	import site current
+}
+:81 {
+	header X-Robots-Tag "noindex, nofollow"
+	import site draft
+}
 """
+DRAFT_PORT = 81
 
 # The files are in a volume, so a new release needs no new container.
 # Without "no-new-privileges": where Docker itself is confined (snap, LXC), AppArmor then refuses to
@@ -359,8 +369,8 @@ class ProxyManager:
             raise HostingError("certificate", f"No certificate for {', '.join(names)}: {r.status_code} {self._message(r)}")
         return int(r.json()["id"])
 
-    def put_host(self, names: list[str], forward: str, port: int, *, old: dict | None) -> None:
-        """Certificate first, so an address that works goes on working when that fails."""
+    def put_host(self, names: list[str], forward: str, port: int, *, old: dict | None) -> int:
+        """Certificate first, so an address that works goes on working when that fails. Returns its id."""
         for h in self.hosts():
             if set(h.get("domain_names") or []) & set(names) and (old is None or h["id"] != old["id"]):
                 raise HostingError("taken", f"{', '.join(h['domain_names'])} is used for {h.get('forward_host')} in Nginx Proxy Manager.")
@@ -368,11 +378,17 @@ class ProxyManager:
                 "certificate_id": self.certificate(names), "ssl_forced": True, "http2_support": True, "block_exploits": True,
                 "allow_websocket_upgrade": True}
         if old is None:
-            self._call("POST", "/nginx/proxy-hosts", {**want, "caching_enabled": False, "access_list_id": 0, "advanced_config": "", "meta": {}, "locations": []})
+            old = self._call("POST", "/nginx/proxy-hosts", {**want, "caching_enabled": False, "access_list_id": 0, "advanced_config": "", "meta": {}, "locations": []})
         elif any(old.get(k) not in (v, int(v) if isinstance(v, bool) else v) for k, v in want.items()) or not old.get("enabled"):
             self._call("PUT", f"/nginx/proxy-hosts/{old['id']}", want)
             if not old.get("enabled"):
                 self._call("POST", f"/nginx/proxy-hosts/{old['id']}/enable")
+        return int(old["id"])
+
+    def disable_host(self, host: dict) -> None:
+        """The certificate stays, so it is back at once. Let's Encrypt gives out only a few a week."""
+        if host.get("enabled"):
+            self._call("POST", f"/nginx/proxy-hosts/{host['id']}/disable")
 
     def drop_certificate(self, cert: int | None) -> None:
         """Only if no address uses it any more."""
@@ -448,7 +464,9 @@ class Hosting:
         """Part of the report: what this server can do and how the websites are."""
         if not self.enabled:
             return None
-        return {"test_domain": self.test_domain, "git": self.git, "sites": self.states()}
+        return {"test_domain": self.test_domain, "git": self.git, "sites": self.states(),
+                # Drafts and the website are apart, and a draft can have another address or none.
+                "features": ["live"]}
 
     def poll(self) -> bool:
         with self._lock:
@@ -529,9 +547,9 @@ class Hosting:
             return "No running container of Nginx Proxy Manager was found on this server."
         return " ".join(f"It runs as “{c['name']}” in: {', '.join(c['networks']) or '-'}." for c in found) + (f" Dockbare is in: {', '.join(own)}." if own else "")
 
-    def publish(self, slug: str, args: dict) -> dict:
+    def _put(self, slug: str, args: dict, folder: str) -> None:
+        """The files or the repository, and the container that answers."""
         name = stack_name(slug)
-        self._check_proxy()
         if args.get("source") == "git":
             repo = args.get("repo")
             if not isinstance(repo, str) or not re.fullmatch(r"https://[^\s@?#]{1,290}", repo) or ".." in repo or not any(repo.startswith(g) for g in self.git):
@@ -539,15 +557,93 @@ class Hosting:
             self.portainer.put_git(name, repo, _shape(GIT_REF, args.get("ref"), "branch or tag"),
                                    _shape(COMPOSE_FILE, args.get("compose_file"), "Compose file"), self.git_login)
         else:
-            self._put_files(slug, args)
+            self._put_files(slug, args, folder)
             self.portainer.put_file(name, self._compose(slug))
         self._connect(slug, args)
-        test = f"{slug}.{self.test_domain}"
-        self._put_host(slug, args, [test], self._own_hosts(slug)[0])
+
+    @staticmethod
+    def _scripted(args: dict) -> dict:
+        return {"script": True} if args.get("script") and args.get("source") != "git" else {}
+
+    def publish(self, slug: str, args: dict) -> dict:
+        """A draft on its own address. Without "target", from an older Muffin, it is also the website."""
+        target = args.get("target")
+        if target not in (None, "draft", "live"):
+            raise HostingError("unknown", "Not a valid target.")
+        self._check_proxy()
+        if target == "live":
+            self._keep_draft(slug, args)
+        self._put(slug, args, "draft" if target == "draft" else "current")
+        if target == "live":
+            self._move_draft(slug, args)
+            return self._scripted(args)
+        address = self._put_draft(slug, args, apart=target == "draft")
         self._watch_on(slug, True)  # it may have been stopped
         if self._own_hosts(slug)[1]:
             self._protect(slug, args)  # a repository may have its first volume now
-        return {"address": f"https://{test}", **({"script": True} if args.get("script") and args.get("source") != "git" else {})}
+        return {"address": address, **self._scripted(args)}
+
+    def live(self, slug: str, args: dict) -> dict:
+        """Everything for the website in one job: the files, its domain, and what runs by itself."""
+        names = self._names(args.get("domains"))
+        if not names:
+            raise HostingError("unknown", "Not without a domain.")
+        self._check_proxy()
+        # Before anything changes, because the entry may only come in a few days.
+        self._look_up(names, f"{slug}.{self.test_domain}")
+        self._keep_draft(slug, args)
+        self._put(slug, args, "current")
+        result = {**self.domain(slug, args), **self._scripted(args)}
+        self._move_draft(slug, args)
+        return result
+
+    # --- the draft
+    def _draft_names(self, slug: str, args: dict) -> list[str]:
+        """The first one is the address, the others are from before and still work."""
+        names = args.get("draft_names")
+        if names is None:
+            return [f"{slug}.{self.test_domain}"]
+        if not isinstance(names, list) or not 1 <= len(names) <= 10:
+            raise HostingError("unknown", "Not a list of names.")
+        return [_shape(DOMAIN, n, "domain") for n in names]
+
+    def _put_draft(self, slug: str, args: dict, *, apart: bool) -> str:
+        names = self._draft_names(slug, args)
+        port = DRAFT_PORT if apart and args.get("source") != "git" else args.get("port")
+        host = self._put_host(slug, {**args, "port": port}, names, self._own_hosts(slug)[0])
+        self.m.db.set_setting(f"hosting_draft:{slug}", host)
+        return f"https://{names[0]}"
+
+    def _keep_draft(self, slug: str, args: dict) -> None:
+        """On a server from before, the draft address shows the website. What it shows now stays there."""
+        if args.get("source") != "git" and self.m.docker.volume_exists(volume_name(slug)):
+            self.m.docker.keep_draft(volume_name(slug))
+
+    def _move_draft(self, slug: str, args: dict) -> None:
+        """The website is online by now, so nothing about the draft may fail the job."""
+        try:
+            test, _ = self._own_hosts(slug)
+            if args.get("draft_on") is False:
+                if test:
+                    self.proxy.disable_host(test)
+            elif test and test.get("enabled") and args.get("source") != "git" and test.get("forward_port") != DRAFT_PORT:
+                self._put_draft(slug, args, apart=True)
+        except HostingError as e:
+            self.m.event("warning", "hosting.draft", f"Website {slug}: the address of the draft could not be changed: {e}")
+
+    def draft(self, slug: str, args: dict) -> dict:
+        """Another address for the draft, or none for now."""
+        if args.get("draft_on") is False:
+            if test := self._own_hosts(slug)[0]:
+                self.proxy.disable_host(test)
+            return {}
+        # A website from before shows its draft on the port of the website.
+        self._keep_draft(slug, args)
+        if args.get("source") != "git":
+            self._put_settings(slug)
+            self.portainer.put_file(stack_name(slug), self._compose(slug))
+            self._connect(slug, args)
+        return {"address": self._put_draft(slug, args, apart=True)}
 
     def _compose(self, slug: str) -> str:
         return COMPOSE % {"stack": stack_name(slug), "volume": volume_name(slug), "network": self.network,
@@ -557,24 +653,29 @@ class Hosting:
     def _caddyfile(self) -> str:
         return CADDYFILE % {"test_domain": self.test_domain}
 
-    def _put_files(self, slug: str, args: dict) -> None:
+    def _put_files(self, slug: str, args: dict, shown: str) -> None:
         number, volume = args.get("number"), volume_name(slug)
         if not isinstance(number, int) or isinstance(number, bool) or number < 1:
             raise HostingError("unknown", "Not a valid release.")
+        # Apart from each other also when both show the same release, because only one may have the script.
+        folder = f"draft-{number}" if shown == "draft" else str(number)
         script = self._script(args.get("script"))
         data = self._download(args.get("url"))
         with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as f:
-            zip_to_tar(data, f"releases/{number}", f, script)
+            zip_to_tar(data, f"releases/{folder}", f, script)
             f.seek(0)
             if not self.m.docker.volume_exists(volume):
                 self.m.docker.create_volume(volume)
             self.m.docker.restore_archive(volume, iter(lambda: f.read(256 * 1024), b""), clear=False)
+        self._put_settings(slug)
+        # In one step, so nobody gets half of each. The one before stays until next time.
+        self.m.docker.switch_release(volume, folder, shown)
+
+    def _put_settings(self, slug: str) -> None:
         settings = io.BytesIO()
         with tarfile.open(fileobj=settings, mode="w") as tar:
             _add(tar, "Caddyfile", self._caddyfile().encode())
-        self.m.docker.restore_archive(volume, iter([settings.getvalue()]), clear=False)
-        # In one step, so nobody gets half of each. The one before stays until next time.
-        self.m.docker.switch_release(volume, number)
+        self.m.docker.restore_archive(volume_name(slug), iter([settings.getvalue()]), clear=False)
 
     def _script(self, url) -> str:
         """What Muffin wants in every page, such as for the visitor numbers. Only its own script."""
@@ -645,24 +746,26 @@ class Hosting:
         return "\n".join([text, *lines])[:1000]
 
     def _own_hosts(self, slug: str) -> tuple[dict | None, dict | None]:
-        """The test address and the real one, as far as they are there."""
+        """The one of the draft and the real one, as far as they are there."""
         test, real = None, None
+        draft = self.m.db.get_setting(f"hosting_draft:{slug}")
         for h in self.proxy.hosts():
             if h.get("forward_host") == stack_name(slug):
-                if f"{slug}.{self.test_domain}" in (h.get("domain_names") or []):
+                if h["id"] == draft or f"{slug}.{self.test_domain}" in (h.get("domain_names") or []):
                     test = h
                 else:
                     real = h
         return test, real
 
-    def _put_host(self, slug: str, args: dict, names: list[str], old: dict | None) -> None:
+    def _put_host(self, slug: str, args: dict, names: list[str], old: dict | None) -> int:
         port = args.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise HostingError("unknown", "Not a valid port.")
         self._look_up(names, f"{slug}.{self.test_domain}")
-        self.proxy.put_host(names, stack_name(slug), port, old=old)
+        host = self.proxy.put_host(names, stack_name(slug), port, old=old)
         if old and set(old.get("domain_names") or []) != set(names):
             self.proxy.drop_certificate(old.get("certificate_id"))
+        return host
 
     def _look_up(self, names: list[str], test: str) -> None:
         """Let's Encrypt only allows a few failures an hour, so look first whether it can work."""
@@ -676,13 +779,16 @@ class Hosting:
             if not there & here:
                 raise HostingError("dns", f"{name}: {', '.join(sorted(there)) or '-'} → {', '.join(sorted(here))}")
 
-    def domain(self, slug: str, args: dict) -> dict:
-        names = args.get("domains")
+    def _names(self, names) -> list[str]:
         if not isinstance(names, list) or len(names) > 10:
             raise HostingError("unknown", "Not a list of names.")
         names = [_shape(DOMAIN, n, "domain") for n in names]
         if any(n == self.test_domain or n.endswith("." + self.test_domain) for n in names):
             raise HostingError("taken", f"Names below {self.test_domain} are for the test addresses.")
+        return names
+
+    def domain(self, slug: str, args: dict) -> dict:
+        names = self._names(args.get("domains"))
         _, real = self._own_hosts(slug)
         if not names:
             if real:
@@ -691,8 +797,18 @@ class Hosting:
             self._unprotect(slug)
             return {}
         self._put_host(slug, args, names, real)
-        service = self._watch(slug, names[0])
-        self._protect(slug, args)
+        return self.services(slug, args)
+
+    def services(self, slug: str, args: dict) -> dict:
+        """The check from outside and the daily backup. Both are on unless Muffin says otherwise."""
+        names = self._names(args.get("domains"))
+        if not names:
+            raise HostingError("unknown", "Not without a domain.")
+        service = self._watch(slug, names[0] if args.get("watch") is not False else None)
+        if args.get("backup") is not False:
+            self._protect(slug, args)
+        else:
+            self._unprotect(slug)
         return {"service": service}
 
     # --- the check from outside, which also tells the client how the website is
@@ -807,6 +923,7 @@ class Hosting:
         for h in self._own_hosts(slug):
             if h:
                 self.proxy.delete_host(h)
+        self.m.db.set_setting(f"hosting_draft:{slug}", None)
         self._watch(slug, None)
         self._unprotect(slug)
         if s := self.portainer.stacks().get(stack_name(slug)):
@@ -815,7 +932,7 @@ class Hosting:
         if self.m.docker.volume_exists(volume_name(slug)):
             self.m.docker.remove_volume(volume_name(slug))
 
-    ACTIONS = {"publish": publish, "domain": domain, "start": start_site, "stop": stop_site, "restart": restart, "logs": logs, "remove": remove}
+    ACTIONS = {"publish": publish, "live": live, "draft": draft, "domain": domain, "services": services, "start": start_site, "stop": stop_site, "restart": restart, "logs": logs, "remove": remove}
 
     # ------------------------------------------------------------ how they are
     def states(self) -> dict[str, str] | None:
