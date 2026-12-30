@@ -1,8 +1,8 @@
 services:
   dockbare:
-    # The published image. IMAGE_TAG pins a release (v3.7.0); every "up" checks the registry.
+    # The published image. IMAGE_TAG pins a release (v3.7.1); every "up" checks the registry.
     # To build from this checkout instead, add docker-compose.build.yml.
-    image: ghcr.io/argseby/dockbare:${IMAGE_TAG:-latest}
+    image: ghcr.io/sbkiunke/dockbare:${IMAGE_TAG:-latest}
     pull_policy: always
     container_name: dockbare
     restart: unless-stopped

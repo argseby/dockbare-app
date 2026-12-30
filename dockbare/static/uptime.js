@@ -19,7 +19,7 @@ const stIcon = (st) => icon(STATUS_ICON[st] || "info", "sm");
 const WINDOWS = [["d1", "24h", "24 hours", 24, "h"], ["d7", "7d", "7 days", 7, "d"], ["d30", "30d", "30 days", 30, "d"], ["d365", "1y", "365 days", 365, "d"]];
 const winDef = () => WINDOWS.find((w) => w[0] === win) || WINDOWS[2];
 const histFor = (i) => (win === "d1" ? (i.history_24h || []) : (i.history || []).slice(-winDef()[3]));
-const REPO = "https://github.com/argseby/dockbare-app";
+const REPO = "https://github.com/sbkiunke/dockbare-app";
 let win = (() => { try { return localStorage.getItem("dockbare.window") || "d30"; } catch (e) { return "d30"; } })();
 const winLabel = () => (WINDOWS.find((w) => w[0] === win) || WINDOWS[2])[1];
 const winLong = () => (WINDOWS.find((w) => w[0] === win) || WINDOWS[2])[2];

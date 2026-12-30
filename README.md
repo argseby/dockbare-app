@@ -5,7 +5,7 @@ and gets everything back when a box dies. I built it for my own servers; it's fr
 use, no account, no license key, no telemetry. Along the way it grew into a small companion for the
 whole Docker host: uptime, resource monitoring with alerts, logs and a few safe cleanup tools. It is a
 personal project, not a product: no support promises, no roadmap, use it at your own risk. Issues and
-PRs are welcome anyway: <https://github.com/argseby/dockbare-app>.
+PRs are welcome anyway: <https://github.com/sbkiunke/dockbare-app>.
 
 ![Dockbare dashboard](image.png)
 
@@ -82,14 +82,19 @@ PRs are welcome anyway: <https://github.com/argseby/dockbare-app>.
 ## Running it
 
 ```bash
-git clone https://github.com/argseby/dockbare-app.git dockbare && cd dockbare
-cp .env.example .env
-docker run --rm ghcr.io/argseby/dockbare python -m dockbare gen-secret
+mkdir dockbare && cd dockbare
+curl -fsSLO https://raw.githubusercontent.com/sbkiunke/dockbare-app/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/sbkiunke/dockbare-app/main/.env.example -o .env
+docker run --rm ghcr.io/sbkiunke/dockbare python -m dockbare gen-secret
 nano .env               # admin password, secret key, encryption key (paste the generated values)
 docker compose up -d
 ```
 
-This runs the published image. To build from the checkout instead:
+This runs the published image, nothing is built. **To update**, run `docker compose up -d` again: it takes the
+newest release, or the one set as `IMAGE_TAG` in `.env`. An installation from before 3.7.1 needs the new
+`docker-compose.yml` first (`git pull` in a checkout); the volumes and `.env` stay.
+
+To build from a checkout of this repository instead:
 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 Open http://127.0.0.1:5000/admin and sign in with the user/password from `.env`. The root URL `/` is the
@@ -105,7 +110,7 @@ host's network traffic (everything else there works without it).
 
 ### Portainer
 
-Create a git stack pointing at <https://github.com/argseby/dockbare-app> and put the settings from `.env.example` into the
+Create a git stack pointing at <https://github.com/sbkiunke/dockbare-app> and put the settings from `.env.example` into the
 stack's *Environment variables* (Portainer writes them to `stack.env`, which both compose files read).
 Set `PROXY_NETWORK` to your reverse-proxy network and `DOCKBARE_PORT` if 5000 is taken.
 [docker-compose.yml](docker-compose.yml) publishes the port for a reverse proxy such as Nginx Proxy
@@ -115,8 +120,8 @@ Both keep the database and the archives in the Docker volumes `dockbare_data` an
 which survive every stack update. Never point `DOCKBARE_DATA_PATH` at a relative `./data` in a git
 stack: Portainer checks each update out into a new directory and the database would start empty
 (remotes, schedules, 2FA gone; the dashboard warns when that happens). Absolute host paths are fine.
-Portainer runs the published image `ghcr.io/argseby/dockbare` and builds nothing. Set `IMAGE_TAG` to a
-release such as `v3.7.0`, and to update, change it and redeploy the stack. Without it, every redeploy
+Portainer runs the published image `ghcr.io/sbkiunke/dockbare` and builds nothing. Set `IMAGE_TAG` to a
+release such as `v3.7.1`, and to update, change it and redeploy the stack. Without it, every redeploy
 takes the newest release. `/api/health` shows the version and the `build` fingerprint that are actually running.
 
 ### Releases

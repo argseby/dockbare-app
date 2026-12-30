@@ -98,7 +98,7 @@ SETTINGS_DEFAULTS = {
     "incident_keep_days": 365,
 }
 WINDOWS = {"d1": 86400, "d7": 7 * 86400, "d30": 30 * 86400, "d365": 365 * 86400}
-REPO_URL = "https://github.com/argseby/dockbare-app"
+REPO_URL = "https://github.com/sbkiunke/dockbare-app"
 CONTEXT_LOG_LINES = 30  # log lines stored with an incident
 NOTIFY_LOG_LINES = 5  # of those, the last few go into the "down" notification
 HISTORY_DAYS_PUBLIC = 365  # daily bars on the status page (the page shows the selected window of it)
