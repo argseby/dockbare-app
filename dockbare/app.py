@@ -223,6 +223,12 @@ def create_app(settings: Settings | None = None, start: bool = True) -> Flask:
         resp.headers["Cache-Control"] = "public, max-age=31536000, immutable" if build_tag == build else "no-cache"
         return resp
 
+    @app.get("/apps.json")
+    def badge_apps():
+        """For static/badge.js, the badge of all apps of kiunke.dev. Here it only shows the version of
+        this server, without a state: the page would not open if Dockbare was down. Nobody else is asked."""
+        return jsonify([{"id": "dockbare", "version": __version__, "status": None}])
+
     def status_page(status_ok: int = 200):
         if core.uptime.settings().get("public_enabled"):
             return page("uptime.html", status_ok)

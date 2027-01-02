@@ -654,6 +654,10 @@ i.ub-ok { background: #16a34a; } i.ub-warn { background: #f59e0b; } i.ub-bad { b
 .login-foot { margin-top: 14px; line-height: 1.6; }
 .login-foot a { color: inherit; }
 .login-foot .icon { width: 12px; height: 12px; vertical-align: -2px; margin-right: 2px; }
+.powered { display: table; margin: 14px auto 0; }
+.powered img { display: block; }
+.powered img + img, [data-theme="dark"] .powered img { display: none; }
+[data-theme="dark"] .powered img + img { display: block; }
 .login-teaser { margin-top: 26px; }
 .login-tagline { margin: 0 0 18px; font-size: 16px; font-weight: 600; line-height: 1.45; color: var(--text); letter-spacing: -.01em; text-align: center; }
 .login-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 18px; }

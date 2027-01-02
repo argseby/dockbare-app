@@ -17,6 +17,13 @@ def test_requires_auth(client):
     assert r.status_code == 404 and b"not enabled" in r.data  # public page off, anonymous visitor
 
 
+def test_badge_on_the_sign_in_page(client):
+    from dockbare import __version__
+    assert client.get("/apps.json").get_json() == [{"id": "dockbare", "version": __version__, "status": None}]
+    page = client.get("/login").data.decode()
+    assert 'alt="Powered by kiunke.dev"' in page and 'badge.js" data-app="dockbare"' in page
+
+
 def test_login_logout_and_csrf(client):
     r = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
     assert r.status_code == 401
